@@ -9,7 +9,7 @@ paths and a phase selected through environment variables:
     set MONAI_PHYSIO_VALIDATION_OUTPUT=C:\\path\\to\\results
     Slicer.exe --no-splash --disable-settings ^
         --additional-module-paths <repo>\\MONAIPhysioExportUSD ^
-        <repo>\\MONAIPhysioRespiratorySimulation ^
+        <repo>\\MONAIPhysioSimulation ^
         --python-script <repo>\\tools\\slicer_validation.py
 
 Phases:
@@ -55,7 +55,7 @@ OUTPUT = Path(os.environ.get(
 TORCH_BUILD = os.environ.get("MONAI_PHYSIO_VALIDATION_TORCH", "2.14.1+cu132")
 WORKER_TIMEOUT_S = 3 * 60 * 60
 
-MODULES = ("MONAIPhysioExportUSD", "MONAIPhysioRespiratorySimulation")
+MODULES = ("MONAIPhysioExportUSD", "MONAIPhysioSimulation")
 CATEGORY = "Simulation"
 
 
@@ -397,7 +397,9 @@ def phase_test(validation: Validation) -> None:
 
 
 def respiration(validation: Validation) -> dict[str, Any]:
-    widget = module_widget("MONAIPhysioRespiratorySimulation")
+    widget = module_widget("MONAIPhysioSimulation")
+    widget.cardiac_enabled.checked = False
+    widget.lung_enabled.checked = True
     widget._download_sample()
     if widget.volume.currentNode() is None:
         raise RuntimeError("sample CT did not load")
@@ -405,7 +407,7 @@ def respiration(validation: Validation) -> dict[str, Any]:
     widget.output.text = str(folder)
     widget.usd_enabled.checked = True
     widget.ct_enabled.checked = True
-    widget.frames.value = 10
+    widget.lung_frames.value = 10
 
     baseline = nvidia_smi("memory.used")
     peak = {"mib": int(baseline) if baseline else 0}
