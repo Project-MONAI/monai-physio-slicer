@@ -1,2 +1,2 @@
 # Installed into Slicer's Python only after explicit user confirmation.
-monai-physio>=2026.11.1
+monai-physio>=2026.11.3

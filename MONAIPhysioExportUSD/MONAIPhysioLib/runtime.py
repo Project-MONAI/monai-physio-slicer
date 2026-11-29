@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 
-MINIMUM_MONAI_PHYSIO = "2026.11.1"
+MINIMUM_MONAI_PHYSIO = "2026.11.3"
 REQUIREMENT = f"monai-physio>={MINIMUM_MONAI_PHYSIO}"
 
 # PyTorch builds published on download.pytorch.org for CPython 3.12 (Windows

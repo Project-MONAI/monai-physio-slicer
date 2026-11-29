@@ -124,25 +124,21 @@ class CardiacSimulationWorkerTests(unittest.TestCase):
 
         from monai_physio import SegmentChestTotalSegmentator
 
-        calls: list[dict] = []
         original = python_api.totalsegmentator
-        python_api.totalsegmentator = lambda *a, **k: calls.append(k)
-        try:
-            with patch.object(torch.cuda, "is_available", return_value=True), patch.object(
-                SegmentChestTotalSegmentator, "_academic_license_is_valid",
-                return_value=False,
-            ), patch.dict(os.environ, {worker.LICENSE_ENVIRONMENT: " aca_TEST123 "}):
-                segmenter = worker.heart_segmenter("totalsegmentator-academic", None, 40)
-                # Without the field the missing license still stops the run.
-                with patch.dict(os.environ, {worker.LICENSE_ENVIRONMENT: ""}):
-                    with self.assertRaisesRegex(RuntimeError, "academic license"):
-                        worker.heart_segmenter("totalsegmentator-academic", None, 40)
-            self.assertTrue(segmenter.has_academic_license)
-            python_api.totalsegmentator(task="total")
-            self.assertEqual(calls[-1]["license_number"], "aca_TEST123")
-            self.assertEqual(calls[-1]["task"], "total")
-        finally:
-            python_api.totalsegmentator = original
+        with patch.object(torch.cuda, "is_available", return_value=True), patch.object(
+            SegmentChestTotalSegmentator, "_academic_license_is_valid",
+            return_value=False,
+        ), patch.dict(os.environ, {worker.LICENSE_ENVIRONMENT: " aca_TEST123 "}):
+            segmenter = worker.heart_segmenter("totalsegmentator-academic", None, 40)
+            # Without the field the missing license still stops the run.
+            with patch.dict(os.environ, {worker.LICENSE_ENVIRONMENT: ""}):
+                with self.assertRaisesRegex(RuntimeError, "academic license"):
+                    worker.heart_segmenter("totalsegmentator-academic", None, 40)
+        # MONAI-Physio passes the number to TotalSegmentator's licensed tasks
+        # (tested in monai-physio); TotalSegmentator itself is not patched.
+        self.assertTrue(segmenter.has_academic_license)
+        self.assertEqual(segmenter.license_number, "aca_TEST123")
+        self.assertIs(python_api.totalsegmentator, original)
 
     def test_totalsegmentator_heart_labels_map_to_simpleware_ids(self) -> None:
         import itk

@@ -1,9 +1,10 @@
 # Validation status
 
 Release **2026.11.1**, validated on 2026-11-05. The cardiac and combined
-simulations, the TotalSegmentator heart segmenters and the module's rename from
-`MONAIPhysioRespiratorySimulation` to `MONAIPhysioSimulation` came after that
-validation: see [Not yet validated](#not-yet-validated).
+simulations, the TotalSegmentator heart segmenters, the module's rename from
+`MONAIPhysioRespiratorySimulation` to `MONAIPhysioSimulation` and the move to
+MONAI-Physio 2026.11.3 came after that validation: see
+[Not yet validated](#not-yet-validated).
 
 ## Environment
 
@@ -101,6 +102,10 @@ and does not install MONAI-Physio.
   pretrained networks. The module's widget was only exercised against stub Qt
   and Slicer modules. [`tools/slicer_validation.py`](../tools/slicer_validation.py)
   runs only the respiratory simulation.
+- Setup, export and the simulations with MONAI-Physio 2026.11.3, the
+  minimum version now, in Slicer. It fades motion outside each organ in
+  proportion to the organ's surface displacement instead of over a fixed
+  distance, and no longer installs torch-scatter (setup installs it).
 - The memory, GPU memory, time and disk use of the combined simulation.
 - End-to-end workflows on macOS and Linux.
 - GPUs other than the one above, including GPUs with less than 16 GB.

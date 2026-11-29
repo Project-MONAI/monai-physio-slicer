@@ -69,14 +69,12 @@ USD_LABEL_NAMES = {LUNG_LABEL: "lung", HEART_LABEL: "heart"}
 RESPIRATORY_STAGES = respiratory.cycle_stages(10)
 CARDIAC_STAGES = respiratory.cycle_stages(10)
 # Values from tutorial 13. Each rhythm's surface displacements are spread by a
-# Gaussian into a continuous field; the lungs drive the whole thorax so keep
-# their full reach, the heart sits in tissue that barely moves with it. The
+# Gaussian into a continuous field; outside each organ MONAI-Physio fades the
+# motion over a distance proportional to the surface's own displacement. The
 # sliding at the pleura and pericardium is softened over a transition band that
 # starts just past the labels, as in cardiac_simulation_worker.
 RESPIRATORY_SIGMA_MM = 15.0
-RESPIRATORY_FALLOFF_MM = RESPIRATORY_SIGMA_MM
 CARDIAC_SIGMA_MM = 10.0
-CARDIAC_FALLOFF_MM = 0.25 * CARDIAC_SIGMA_MM
 DIRECTION_OFFSET_MM = cardiac.EXTERIOR_DIRECTION_OFFSET_MM
 DIRECTION_TRANSITION_MM = cardiac.EXTERIOR_DIRECTION_TRANSITION_MM
 # The deformation fields are sampled on the CT grid scaled by this factor: they
@@ -159,7 +157,6 @@ def stage_transforms(
     fitted_reference_mesh_file: Path,
     stages: list[float],
     sigma_mm: float,
-    falloff_distance_mm: float,
     interior_mask: Any,
     grid: Any,
     with_inverse: bool,
@@ -176,8 +173,9 @@ def stage_transforms(
     only when the CT is warped, is what resampling an image into that stage's
     frame needs. Both are spread into continuous fields and restricted to the
     motion along the organ's surface normal outside ``interior_mask``, fading to
-    zero by ``falloff_distance_mm``: the surrounding tissue is pushed and pulled
-    by the organ without being dragged along it.
+    zero over a distance proportional to the surface's displacement: the
+    surrounding tissue is pushed and pulled by the organ without being dragged
+    along it.
     """
     import numpy as np
     import pyvista as pv
@@ -231,7 +229,6 @@ def stage_transforms(
                 interior_mask,
                 DIRECTION_OFFSET_MM,
                 DIRECTION_TRANSITION_MM,
-                falloff_distance_mm,
             )
         )
         if with_inverse:
@@ -250,7 +247,6 @@ def stage_transforms(
                     transform_tools.transform_image(interior_mask, unrestricted, grid),
                     DIRECTION_OFFSET_MM,
                     DIRECTION_TRANSITION_MM,
-                    falloff_distance_mm,
                 )
             )
         predicted = (
@@ -375,12 +371,12 @@ def run(
     with_ct = ct_dir is not None
     respiratory_forward, respiratory_inverse = stage_transforms(
         lung_model_dir, lung_coefficients_file, lung_mesh_file, RESPIRATORY_STAGES,
-        RESPIRATORY_SIGMA_MM, RESPIRATORY_FALLOFF_MM, lung_interior, grid, with_ct,
+        RESPIRATORY_SIGMA_MM, lung_interior, grid, with_ct,
         "respiratory", phases, PREDICT_START, 68, log_level,
     )
     cardiac_forward, cardiac_inverse = stage_transforms(
         heart_model_dir, heart_coefficients_file, heart_mesh_file, CARDIAC_STAGES,
-        CARDIAC_SIGMA_MM, CARDIAC_FALLOFF_MM, heart_interior, grid, with_ct,
+        CARDIAC_SIGMA_MM, heart_interior, grid, with_ct,
         "cardiac", phases, 68, 76, log_level,
     )
     n_phases, n_stages = len(respiratory_forward), len(cardiac_forward)
