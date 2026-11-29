@@ -24,14 +24,8 @@ import json
 import logging
 import os
 import sys
-import warnings
 from pathlib import Path
 from typing import Any, Optional, cast
-
-# monai-physio's import-time install hints (CuPy, uv extras) do not apply to
-# Slicer's pip-managed Python; keep them out of the module log.
-for _hint in (r"CuPy is not installed", r"monai-physio was installed with pip"):
-    warnings.filterwarnings("ignore", message=_hint, category=UserWarning)
 
 DEFAULT_FRAMES = 10
 DEFAULT_CYCLES_PER_MINUTE = 12.0
@@ -516,7 +510,6 @@ def run(
         warp_background_value=-1000.0,
         smoothing_sigma_mm=SMOOTHING_SIGMA_MM,
         exterior_mask=lung_only_mask if ct_dir else None,
-        exterior_falloff_distance_mm=10.0,
     )
     images = []
     if ct_dir is not None:

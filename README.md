@@ -38,10 +38,12 @@ TotalSegmentator academic license (see below).
 | Disk | several GB for the Python packages | same | plus about 1.4 GB of network weights, and, for a 4D-CT, disk space for every frame (tutorial 13 measured about 0.4 GB each for its chest CT) |
 
 PyTorch is always installed, because MONAI-Physio depends on it (and on
-torch-scatter, torch-geometric and Warp). Slicer does not ship PyTorch. If a
-PyTorch is already installed in Slicer, for example by the PyTorch extension,
-setup keeps it when a prebuilt torch-scatter wheel exists for that build;
-otherwise choose a build from the **PyTorch** menu. The GPU must be supported
+torch-geometric and Warp); setup also installs torch-scatter, which the
+simulations' motion networks need but MONAI-Physio does not install. Slicer
+does not ship PyTorch. If a PyTorch is already installed in Slicer, for example
+by the PyTorch extension, setup keeps it when a prebuilt torch-scatter wheel
+exists for that build; otherwise choose a build from the **PyTorch** menu. The
+GPU must be supported
 by the PyTorch build: Blackwell / RTX 50 GPUs need CUDA 12.8 or newer. If you
 only export surfaces, choose a CPU build: it is a much smaller download.
 
@@ -81,7 +83,7 @@ Then:
    **Set up MONAI-Physio in Slicer...**. Setup uses Slicer's Python package
    manager and asks for confirmation before installing. Restart Slicer if
    packages were installed or changed. The modules need MONAI-Physio
-   **2026.11.1** or newer; with an older version installed, Apply asks you to
+   **2026.11.3** or newer; with an older version installed, Apply asks you to
    run setup, which upgrades it.
 3. Work runs in Slicer's bundled `PythonSlicer`, using the same installed
    Python packages as Slicer while keeping the UI responsive.

@@ -163,7 +163,7 @@ class CombinedSimulationRunTests(unittest.TestCase):
             (self.vtp / f"Chest_{coefficients}.json").write_text("[]")
 
     @staticmethod
-    def constant_fields(model_dir, coefficients, mesh, stages, sigma, falloff,
+    def constant_fields(model_dir, coefficients, mesh, stages, sigma,
                         mask, grid, with_inverse, label, *rest):
         """Stand-in for the networks: the stage's index in mm along x, tenfold
         smaller for the heart, in both directions."""

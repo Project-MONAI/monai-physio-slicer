@@ -86,10 +86,10 @@ WHOLE_HEART_NAME = "heart_minus_interior_chambers"
 # tutorials register heart frames on a 1 mm grid.
 FIT_MARGIN_MM = 40.0
 FIT_SPACING_MM = 1.0
-# Values from tutorial 13: the heart sits in tissue that barely moves with it,
-# so its push and pull reaches only a quarter of the smoothing sigma outside it.
+# Values from tutorial 13. Outside the heart MONAI-Physio fades the motion over
+# a distance proportional to the heart surface's own displacement, so the
+# surrounding tissue follows the heart into the space it vacates.
 SMOOTHING_SIGMA_MM = 10.0
-EXTERIOR_FALLOFF_MM = 0.25 * SMOOTHING_SIGMA_MM
 EXTERIOR_DIRECTION_OFFSET_MM = 3.0
 EXTERIOR_DIRECTION_TRANSITION_MM = 5.0
 
@@ -150,23 +150,6 @@ def remap_nvsegment_heart(labelmap: Any) -> Any:
 LICENSE_ENVIRONMENT = "MONAI_PHYSIO_TOTALSEGMENTATOR_LICENSE"
 
 
-def use_license_number(license_number: str) -> None:
-    """Make every TotalSegmentator call of MONAI-Physio pass license_number=.
-
-    MONAI-Physio imports totalsegmentator.python_api.totalsegmentator at each
-    call and does not take a license, so wrap the function it will find.
-    TotalSegmentator stores the number in its own configuration, as
-    'totalseg_set_license' does; it is kept out of the log and command lines.
-    """
-    import functools
-
-    from totalsegmentator import python_api
-
-    python_api.totalsegmentator = functools.partial(
-        python_api.totalsegmentator, license_number=license_number
-    )
-
-
 def heart_segmenter(name: str, simpleware_exe: Optional[str], log_level: int) -> Any:
     """Return the segmenter that produces the heart labelmap of the CT."""
     if name == "simpleware":
@@ -199,16 +182,16 @@ def heart_segmenter(name: str, simpleware_exe: Optional[str], log_level: int) ->
 
         segmenter = SegmentChestTotalSegmentator(log_level=log_level)
         if name == "totalsegmentator-academic":
-            license_number = os.environ.get(LICENSE_ENVIRONMENT, "").strip()
-            if license_number:
-                use_license_number(license_number)
-                # TotalSegmentator checks the number itself, and stops if it
-                # is not a valid academic license.
-                segmenter.has_academic_license = True
-            else:
-                # Without a license MONAI-Physio would fall back to the heart
-                # as one structure; a run that asked for the chambers must not.
-                segmenter.set_has_academic_license(True)
+            # An entered number goes to TotalSegmentator's licensed tasks,
+            # which check it themselves and stop if it is not a valid academic
+            # license; TotalSegmentator then stores it in its configuration.
+            # It is kept out of the log and command lines. Without one,
+            # MONAI-Physio checks for an installed license and would otherwise
+            # fall back to the heart as one structure; a run that asked for
+            # the chambers must not.
+            segmenter.set_has_academic_license(
+                True, license_number=os.environ.get(LICENSE_ENVIRONMENT)
+            )
             if not segmenter.has_academic_license:
                 raise RuntimeError(
                     "TotalSegmentator's heartchambers_highres model needs an "
@@ -427,7 +410,6 @@ def run(
         exterior_mask=heart_mask if ct_dir else None,
         exterior_direction_offset_mm=EXTERIOR_DIRECTION_OFFSET_MM,
         exterior_direction_transition_mm=EXTERIOR_DIRECTION_TRANSITION_MM,
-        exterior_falloff_distance_mm=EXTERIOR_FALLOFF_MM,
     )
     images = []
     if ct_dir is not None:
