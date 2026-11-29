@@ -304,8 +304,12 @@ class MONAIPhysioHelper:
     def start_worker(
         self, python: Path, arguments: list[str],
         working_directory: Optional[Path] = None,
+        extra_environment: Optional[dict[str, str]] = None,
     ) -> None:
         """Start the worker process, streaming its output to the log.
+
+        extra_environment adds variables for the worker (and its child
+        processes), for values that should not appear on its command line.
 
         Some MONAI-Physio steps download into paths relative to the working
         directory, so long-running workers should be given a cache folder.
@@ -325,6 +329,8 @@ class MONAIPhysioHelper:
         for key, value in slicer.util.startupEnvironment().items():
             environment.insert(key, value)
         environment.insert("PYTHONIOENCODING", "utf-8")
+        for key, value in (extra_environment or {}).items():
+            environment.insert(key, value)
         self.process.setProcessEnvironment(environment)
         self.process.setProcessChannelMode(qt.QProcess.MergedChannels)
         self.process.readyReadStandardOutput.connect(self._read_log)

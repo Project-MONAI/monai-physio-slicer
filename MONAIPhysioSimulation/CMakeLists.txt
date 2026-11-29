@@ -1,5 +1,5 @@
 # Modified from Slicer's Scripted module template; see LICENSES/Slicer.txt.
-set(MODULE_NAME MONAIPhysioRespiratorySimulation)
+set(MODULE_NAME MONAIPhysioSimulation)
 
 # Shared code is MONAIPhysioLib, installed with MONAIPhysioExportUSD.
 set(MODULE_PYTHON_SCRIPTS

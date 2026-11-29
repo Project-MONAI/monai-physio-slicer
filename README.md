@@ -8,33 +8,34 @@ modules, both in Slicer's **Simulation** category:
 - **MONAI Physio USD Export** writes Slicer surface models, or tetrahedral or
   hexahedral volume meshes made from them, to an OpenUSD file, keeping
   geometry, placement and appearance, and can rewrite it as the scene changes.
-- **MONAI-Physio Respiratory and Cardiac Simulation** predicts one breathing
-  cycle of lung motion, or one heartbeat of heart motion, from a chest CT and
-  loads the moving surfaces and the warped 4D-CT as Slicer sequences, with an
-  animated USD for Omniverse.
+- **MONAI-Physio Simulation** predicts one breathing cycle of lung motion, one
+  heartbeat of heart motion, or both together (the heart beating while the
+  lungs breathe) from one chest CT, and loads the moving surfaces and the
+  warped 4D-CT as Slicer sequences, with an animated USD for Omniverse.
 
 ![USD export of the sample models](docs/images/export-usd.png)
 
-![Respiratory simulation of the sample chest CT](docs/images/respiratory-simulation.png)
+![Respiratory simulation of the sample chest CT](docs/images/simulation.png)
 
 **Status:** experimental. See [validation status](docs/VALIDATION.md) for the
 Slicer releases, platforms and GPUs it has been tested on.
 **License:** Apache License 2.0; see [LICENSE.txt](LICENSE.txt) and
 [NOTICE.txt](NOTICE.txt) for retained Slicer-template attribution.
-NV-Segment-CTMR, which the respiratory simulation downloads, has its own
-non-commercial research license (see below).
+NV-Segment-CTMR, which the simulations download, has its own non-commercial
+research license, and TotalSegmentator's `heartchambers_highres` model needs a
+TotalSegmentator academic license (see below).
 **Maintainer:** [Stephen Aylward](https://github.com/aylward).
 **Publication:** none yet.
 
 ## Requirements
 
-| | USD Export: surface, hexahedra | USD Export: tetrahedra | Respiratory and Cardiac Simulation |
+| | USD Export: surface, hexahedra | USD Export: tetrahedra | Simulation (respiratory, cardiac, combined) |
 | --- | --- | --- | --- |
 | Slicer | 5.10 or newer (Python 3.12) | same | same |
 | PyTorch | installed by setup (CPU build is enough) | CUDA build | CUDA build |
 | GPU | not needed | CUDA GPU | CUDA GPU with 16 GB or more (about 15 GB used in [validation](docs/VALIDATION.md)) |
-| System memory | | | about 40 GB free, RAM plus page file, for a 512x512 chest CT (respiratory peak 37 GB, cardiac 24 GB) |
-| Disk | several GB for the Python packages | same | plus about 1.4 GB of network weights |
+| System memory | | | about 40 GB free, RAM plus page file, for a 512x512 chest CT (respiratory peak 37 GB, cardiac 24 GB; the combined simulation runs the two fits one after the other) |
+| Disk | several GB for the Python packages | same | plus about 1.4 GB of network weights, and, for a 4D-CT, disk space for every frame (tutorial 13 measured about 0.4 GB each for its chest CT) |
 
 PyTorch is always installed, because MONAI-Physio depends on it (and on
 torch-scatter, torch-geometric and Warp). Slicer does not ship PyTorch. If a
@@ -52,13 +53,15 @@ Downloads happen only on these actions:
 | Action | Downloads | From |
 | --- | --- | --- |
 | **Set up MONAI-Physio in Slicer...** (asks first) | PyTorch and torchvision, torch-scatter, MONAI-Physio and its dependencies: several GB | download.pytorch.org; data.pyg.org or this repository's [`Data` release](https://github.com/Project-MONAI/monai-physio-slicer/releases/tag/Data); PyPI |
-| First **Apply** in Respiratory Simulation (asks first) | Pretrained lung-motion and registration networks, about 0.5 GB, into `~/.monai_physio/network_weights` | MONAI-Physio's model locations |
+| First respiratory **Apply** (asks first) | Pretrained lung-motion and registration networks, about 0.5 GB, into `~/.monai_physio/network_weights` | MONAI-Physio's model locations |
 | same | NV-Segment-CTMR weights, about 870 MB, into the Hugging Face cache | Hugging Face |
 | First cardiac **Apply** (asks first) | Pretrained Duke heart-motion network and heart shape model into `~/.monai_physio/network_weights` | MONAI-Physio's GitHub release |
+| First **Apply** with a TotalSegmentator heart segmenter | TotalSegmentator's models (`total`, `lung_vessels`, `body`, and with the academic license `heartchambers_highres` and `tissue_4_types`) into `~/.totalsegmentator` | TotalSegmentator's download locations |
+| First combined **Apply** (asks first) | Both pretrained networks above | as above |
 | **Download sample models** / **Download sample** | Sample model scene (80 MB) / chest CT (89 MB), cached | this repository's `Data` release |
 
-The first setup and the first respiratory simulation are therefore much
-slower than later runs. Nothing is uploaded or sent anywhere.
+The first setup and the first run of each simulation are therefore much slower
+than later runs. Nothing is uploaded or sent anywhere.
 
 ## Installation
 
@@ -66,14 +69,14 @@ From Slicer's **Extensions Manager**, install **MONAIPhysio** and restart
 Slicer. To run from source instead:
 
 1. Download this repository and extract it.
-2. In Slicer, add the **`MONAIPhysioExportUSD` and `MONAIPhysioRespiratorySimulation`
+2. In Slicer, add the **`MONAIPhysioExportUSD` and `MONAIPhysioSimulation`
    directories** to **Edit > Application Settings > Modules >
    Additional module paths**, then restart Slicer.
 
 Then:
 
 1. Open **Simulation > MONAI Physio USD Export** or
-   **Simulation > MONAI-Physio Respiratory and Cardiac Simulation**.
+   **Simulation > MONAI-Physio Simulation**.
 2. Pick a build in the **PyTorch** menu if needed (see Requirements) and click
    **Set up MONAI-Physio in Slicer...**. Setup uses Slicer's Python package
    manager and asks for confirmation before installing. Restart Slicer if
@@ -181,10 +184,19 @@ coloring is not carried over), and store the element size as
 `monai_physio:element_size_mm` custom data. The voxel grid of one model is
 limited to 30 million voxels.
 
+## Choosing the motion
+
+**MONAI-Physio Simulation** has the sections **Input**, **Cardiac motion**,
+**Lung motion**, **Output** and **Log**. Each motion section has a checkbox that
+enables it, with its own frame count and rate: cardiac motion is enabled and
+lung motion disabled by default. Enable one for that organ alone, or both to
+animate the heart beating while the lungs breathe on one CT (see
+[Combined](#combined-respiratory-and-cardiac-simulation)); the run does not
+start with neither enabled.
+
 ## Respiratory simulation
 
-**MONAI-Physio Respiratory and Cardiac Simulation**, with **Simulation** set
-to **Respiratory (lungs)**, follows
+With only **Lung motion** enabled, the module follows
 [tutorial 0](https://github.com/Project-MONAI/monai-physio/blob/main/tutorials/tutorial_00_infer_respiratory_motion_tcia_lung_3d_ct.ipynb)
 of MONAI-Physio on a chest CT already loaded in Slicer: it segments the lung
 lobes, fits the lung PCA shape model, and predicts one respiratory cycle (10 stages, 0.0-0.9, by default)
@@ -223,16 +235,17 @@ copy from an earlier release is otherwise kept.
     CT/    the CT warped to each stage (<name>_s000_ct.mha ... _s090_ct.mha)
     <name>_respiration.usd   the animated USD
   ```
-  The surfaces are always written and load as the **Lung surfaces** sequence,
+  The surfaces are always written (to the **VTK surface subfolder name**
+  folder) and load as the **Lung surfaces** sequence,
   colored with Slicer's GenericAnatomyColors lung color. **Write an animated
   USD file** adds the USD, in **Slicer colors** (the same lung color) or
   **MONAI-Physio anatomy materials** (the lung OmniSurface material). **Write
   the 4D-CT** adds `CT/`, loaded as the **Lung 4D-CT** sequence; leaving it off
   skips the warping, the slowest and most memory-hungry part.
 
-**Frames per cycle** (2-50, default 10) sets how many stages are simulated, and
-**Breaths per minute** (default 12) the breathing rate: the USD and the sequence
-browser play at frames x cycles / 60 frames per second (2 fps by default, one
+**Frames per breath** (2-50, default 10) sets how many stages are simulated, and
+**Respirations per minute** (default 12) the breathing rate: the USD and the sequence
+browser play (shown as **Playback** in **Output**) at frames x cycles / 60 frames per second (2 fps by default, one
 cycle every 5 s), looping. One sequence browser, **Respiratory motion**, drives
 both sequences. The run needs a CUDA GPU that the installed PyTorch supports.
 If the build does not support the GPU (for example a CUDA 12.6 build on an
@@ -241,7 +254,7 @@ choose a matching build in the **PyTorch** menu above the setup button.
 
 ## Cardiac simulation
 
-With **Simulation** set to **Cardiac (heart)**, the same module follows MONAI-Physio's
+With only **Cardiac motion** enabled, the same module follows MONAI-Physio's
 [cardiac tutorial 0](https://github.com/Project-MONAI/monai-physio/blob/main/tutorials/tutorial_00_infer_cardiac_motion_duke_heart_4d_labelmaps.ipynb),
 segmenting the heart of the selected chest CT the way
 [tutorial 13](https://github.com/Project-MONAI/monai-physio/blob/main/tutorials/tutorial_13_combine_heart_and_lung_motion_chest_3d_ct.py)
@@ -251,24 +264,91 @@ pretrained Duke heart-motion MeshGraphNet. The 4D-CT is warped with the heart's
 motion confined to its surroundings (sliding at the pericardium, fading out
 within a few millimeters).
 
-**Heart segmenter** chooses how the heart is segmented:
+**Heart segmenter** (in the **Cardiac motion** section, with **Frames per
+heartbeat** and **Beats per minute**) chooses how the heart is segmented. Every choice but
+Simpleware maps its heart labels onto the ASCardio ones the model was built
+from, which only approximates them, and runs on a CUDA GPU:
 
 - **Simpleware Medical ASCardio**: the segmenter the heart shape model and
   network were built from, so it gives the geometry they expect. It needs a
-  separate, commercial Synopsys Simpleware Medical installation; set
-  **Simpleware executable** to its `ConsoleSimplewareMedical.exe` (empty uses
+  separate, commercial Synopsys Simpleware Medical installation; the editable
+  **Simpleware executable** field, shown with this choice, sets its `ConsoleSimplewareMedical.exe` (empty uses
   MONAI-Physio's default path).
-- **NV-Segment-CTMR**: free for non-commercial research and needs a CUDA GPU.
-  Its heart labels are mapped onto the ASCardio ones, which only approximates
-  them. On non-contrast CTs, including the sample chest CT, it returns the
-  heart without separate ventricles, so the fitted heart includes their
-  cavities and the predicted motion is unreliable; the log warns when that
-  happens.
+- **NV-Segment-CTMR**: free for non-commercial research. On non-contrast CTs,
+  including the sample chest CT, it returns the heart without separate
+  ventricles, so the fitted heart includes their cavities and the predicted
+  motion is unreliable; the log warns when that happens.
+- **TotalSegmentator**: MONAI-Physio's TotalSegmentator segmenter without a
+  license. The open `total` task labels the heart as one structure, with no
+  chambers, so, as with NV-Segment-CTMR on a non-contrast CT, the fitted heart
+  includes the chamber cavities and the log warns that the motion is
+  unreliable.
+- **TotalSegmentator heartchambers_highres (academic license)**: adds
+  TotalSegmentator's `heartchambers_highres` task, which separates the
+  myocardium and the four chambers, giving the ventricles the model needs. That
+  model is not openly available: it needs a TotalSegmentator academic license
+  (free, for non-commercial use; request one at
+  <https://backend.totalsegmentator.com/license-academic/>). Either enter the
+  key (`aca_...`) in the optional **TotalSegmentator license** field, which
+  appears with this choice and is passed to TotalSegmentator as
+  `license_number` (TotalSegmentator then stores it itself, so once is enough;
+  the module does not save it, log it or put it on a command line), or install
+  it once with `totalseg_set_license -l <key>` in Slicer's Python
+  (`PythonSlicer`). The run
+  stops with that instruction when no license is installed, instead of
+  quietly segmenting the heart as one structure. The pulmonary artery it also
+  segments has no counterpart in the heart model and is left out.
+
+TotalSegmentator also runs its `lung_vessels` and `body` tasks, which these
+simulations do not use, so it takes longer than its heart labels alone would.
 
 Results load as the **Heart surfaces** and **Heart 4D-CT** sequences under the
 **Cardiac motion** browser, and the USD is `<name>_heartbeat.usd` (**MONAI-Physio
-anatomy materials** use the heart OmniSurface material). **Beats per minute**
-(default 60) sets the playback rate; each simulation keeps its own rate.
+anatomy materials** use the heart OmniSurface material). **Frames per
+heartbeat** (2-50, default 10) sets the stages simulated and **Beats per minute**
+(default 60) the playback rate.
+
+## Combined respiratory and cardiac simulation
+
+With **Cardiac motion** and **Lung motion** both enabled, the
+module follows MONAI-Physio's
+[tutorial 13](https://github.com/Project-MONAI/monai-physio/blob/main/tutorials/tutorial_13_combine_heart_and_lung_motion_chest_3d_ct.py)
+and animates one ungated chest CT with both rhythms at once, with no 4D
+acquisition. It segments and fits the heart (with the **Heart segmenter** above)
+and then the lungs, each in its own process as in the single simulations, then
+predicts both rhythms with their pretrained networks and composes them: each
+network's displacements are spread into a continuous field that slides at the
+pleura and pericardium, the heart's field is applied first, the lungs' on top,
+and every frame interpolates between the breath phases and heartbeat stages
+around it. The heart beats independently of the breath.
+
+- **Respirations per minute** and **Beats per minute** set the two rates. The
+  sequence covers one breath and a whole number of heartbeats, so that it loops
+  without a jump: the heart rate is rounded to a whole number of beats per
+  breath (the module shows how many, and the log reports the rate played), at
+  least one. At 12 breaths and 60 beats per minute that is 5 beats per breath.
+- **Frames per breath** (2-200, default 40) is the number of frames over that
+  breath. A beat needs at least two frames to be shown, so the run does not
+  start when there are fewer than twice as many frames as beats per breath.
+  **Frames per heartbeat** is then not editable: it shows the frames per breath
+  divided by the beats per breath.
+- **Output**: as for the single simulations, in the same folder layout.
+  `VTP/` holds the fitted lung and heart surfaces at every frame
+  (`<name>_lung_f000.vtp`, `<name>_heart_f000.vtp`, ...) and loads as the
+  **Lung surfaces** and **Heart surfaces** sequences; `CT/` holds the CT warped
+  by the combined motion at each frame (`<name>_f000_ct.mha`, ...) and loads as
+  the **Lung and heart 4D-CT** sequence, all under the **Respiratory and cardiac
+  motion** browser; the USD is `<name>_simulation.usd` and holds both organs as
+  `lung` and `heart` prims, each in its Slicer color or its MONAI-Physio
+  anatomy material. Writing the 4D-CT is the slowest part and needs disk space
+  for every frame (tutorial 13 measured about 0.4 GB per frame for its chest
+  CT, since resampling loses the compression the original had).
+- **Lungs and heart** keep their single-simulation segmentation: NV-Segment-CTMR
+  for the lung lobes, and the chosen heart segmenter. With NV-Segment-CTMR as
+  the heart segmenter it runs twice, once per organ.
+
+The combined simulation needs both pretrained networks (downloaded once, after
+asking) and the memory and GPU of the single simulations.
 
 ## What is preserved
 
@@ -308,8 +388,8 @@ Each module has a Slicer self-test. In Slicer's Python console:
 ```python
 from MONAIPhysioExportUSD import MONAIPhysioExportUSDTest
 MONAIPhysioExportUSDTest().runTest()
-from MONAIPhysioRespiratorySimulation import MONAIPhysioRespiratorySimulationTest
-MONAIPhysioRespiratorySimulationTest().runTest()
+from MONAIPhysioSimulation import MONAIPhysioSimulationTest
+MONAIPhysioSimulationTest().runTest()
 ```
 
 They create and remove their own nodes, and do not download data or clear
@@ -318,7 +398,8 @@ tests, on Windows, macOS and Linux every night.
 
 [`tools/slicer_validation.py`](tools/slicer_validation.py) runs both modules
 end to end in an installed Slicer: setup, self-tests, export of the sample
-models and a respiratory simulation of the sample CT. It installs packages and
+models and a respiratory simulation of the sample CT. The cardiac and combined
+simulations are not covered by it. It installs packages and
 downloads data, so use a Slicer you can restore; see
 [VALIDATION.md](docs/VALIDATION.md).
 

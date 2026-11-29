@@ -35,6 +35,7 @@ for _hint in (r"CuPy is not installed", r"monai-physio was installed with pip"):
 
 DEFAULT_FRAMES = 10
 DEFAULT_CYCLES_PER_MINUTE = 12.0
+WEIGHTS_SUBFOLDER = "physicsnemo_mgn_lung_motion"
 # MONAI-Physio names stage files s{int(stage * 100):03d}; stages closer than
 # 0.02 can truncate to the same name, so keep at most 50 frames per cycle.
 MAX_FRAMES = 50
@@ -81,9 +82,22 @@ FIT_SPACING_MM = 1.5
 LUNG_MODEL_POINTS = 194_010
 
 
+# The share of the progress bar this process reports into. The combined worker
+# runs the other workers' fits as child processes and gives each its own share.
+_progress_range = (0.0, 100.0)
+
+
+def set_progress_range(low: float, high: float) -> None:
+    """Report this process's 0-100 percent as low-high of the progress bar."""
+    global _progress_range
+    _progress_range = (low, high)
+
+
 def progress(percent: float, message: str) -> None:
     """Report progress to the Slicer module, which drives its progress bar."""
-    print(f"PROGRESS {int(round(percent))} {message}", flush=True)
+    low, high = _progress_range
+    print(f"PROGRESS {int(round(low + (high - low) * percent / 100))} {message}",
+          flush=True)
 
 
 class PhaseProgress:
@@ -377,7 +391,7 @@ def run(
     for directory in (vtp_dir, ct_dir, usd_dir):
         if directory is not None:
             directory.mkdir(parents=True, exist_ok=True)
-    model_dir = weights_dir / "physicsnemo_mgn_lung_motion"
+    model_dir = weights_dir / WEIGHTS_SUBFOLDER
     # process_time_series names predicted surfaces after this file's stem.
     pca_coefficients_file = vtp_dir / f"{name}_surface.json"
     fitted_reference_mesh_file = vtp_dir / f"{name}_ssm_surface.vtp"
@@ -606,7 +620,11 @@ def main(argv: Optional[list[str]] = None) -> None:
     # Internal: the step a child process runs (see fit_in_child_process).
     parser.add_argument("--phase", choices=("fit", "predict", "all"),
                         help=argparse.SUPPRESS)
+    parser.add_argument("--progress-range", type=float, nargs=2,
+                        metavar=("LOW", "HIGH"), help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.progress_range:
+        set_progress_range(*args.progress_range)
     if args.phase == "fit":
         # The parent probed the GPU; CUDA_VISIBLE_DEVICES is inherited.
         exit_with_parent()

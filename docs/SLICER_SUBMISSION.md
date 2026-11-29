@@ -16,8 +16,9 @@ Slicer's **Simulation** category:
 - **MONAI Physio USD Export** exports surface models, or tetrahedral or
   hexahedral volume meshes made from them, to an OpenUSD file for NVIDIA
   Omniverse.
-- **MONAI-Physio Respiratory Simulation** predicts one respiratory cycle of
-  lung motion from a chest CT and writes lung surfaces, a 4D-CT and an
+- **MONAI-Physio Simulation** predicts one respiratory cycle of lung motion,
+  one heartbeat of heart motion, or both together (as in MONAI-Physio's
+  tutorial 13) from a chest CT and writes the surfaces, a 4D-CT and an
   animated USD, loaded back as Slicer sequences.
 
 ## Repositories and branches
@@ -78,7 +79,8 @@ The extension factory picks up the new commits on its next nightly build.
 - Run [`tools/slicer_validation.py`](../tools/slicer_validation.py) in each
   Slicer release the catalog lists. It drives both modules through their
   widgets: dependency setup, self-tests, USD export of the sample models,
-  respiratory simulation of the sample CT, and a run with the GPU hidden. See
+  respiratory simulation of the sample CT (not the cardiac or combined
+  simulations), and a run with the GPU hidden. See
   [VALIDATION.md](VALIDATION.md) for the procedure and results. Use a Slicer
   installation you can restore, because setup installs several GB of
   packages.
@@ -115,17 +117,19 @@ modules download only after the user asks:
 | **Set up MONAI-Physio in Slicer...**, after a confirmation | PyTorch and torchvision for the chosen build | download.pytorch.org |
 | same | torch-scatter wheel | data.pyg.org, or this repository's [`Data` release](https://github.com/Project-MONAI/monai-physio-slicer/releases/tag/Data) (Windows, Python 3.12) |
 | same | MONAI-Physio and its dependencies | PyPI |
-| First respiratory simulation, after a confirmation | Pretrained lung-motion and registration networks (about 0.5 GB) into `~/.monai_physio/network_weights` | MONAI-Physio's download locations |
-| First respiratory simulation | NV-Segment-CTMR weights (about 870 MB) into the Hugging Face cache | Hugging Face |
+| First respiratory or combined simulation, after a confirmation | Pretrained lung-motion and registration networks (about 0.5 GB) into `~/.monai_physio/network_weights` | MONAI-Physio's download locations |
+| First respiratory or combined simulation | NV-Segment-CTMR weights (about 870 MB) into the Hugging Face cache | Hugging Face |
+| First cardiac or combined simulation, after a confirmation | Pretrained Duke heart-motion network and heart shape model into `~/.monai_physio/network_weights` | MONAI-Physio's GitHub release |
+| First simulation with a TotalSegmentator heart segmenter | TotalSegmentator's models into `~/.totalsegmentator`; `heartchambers_highres` only with the user's own TotalSegmentator academic license | TotalSegmentator's download locations |
 | **Download sample models** / **Download sample** | Sample scene (80 MB) / chest CT (89 MB) | this repository's `Data` release |
 
-Setup downloads several GB, and the first respiratory simulation also
-downloads the networks, so the first use is much slower than later ones.
+Setup downloads several GB, and the first run of each simulation also
+downloads its networks, so the first use is much slower than later ones.
 Nothing is uploaded. The same information is in the README and in each
 module's help text.
 
 Hardware: surface and hexahedra export run on the CPU. Tetrahedra export and
-respiratory simulation need a CUDA GPU supported by the installed PyTorch
+the simulations need a CUDA GPU supported by the installed PyTorch
 build (Blackwell / RTX 50 GPUs need CUDA 12.8 or newer). Respiratory
 simulation used about 15 GB of GPU memory in validation, so a GPU with 16 GB
 or more is recommended.

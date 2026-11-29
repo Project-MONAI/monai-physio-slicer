@@ -12,15 +12,20 @@ as the respiratory worker. Run with PythonSlicer::
 
     python cardiac_simulation_worker.py --image CT.nrrd --name NAME
         --weights-dir DIR --vtp-dir DIR [--ct-dir DIR]
-        [--segmenter simpleware|nvsegment] [--simpleware-exe PATH]
+        [--segmenter simpleware|nvsegment|totalsegmentator|totalsegmentator-academic]
+        [--simpleware-exe PATH]
         [--usd-dir DIR [--usd-colors slicer|anatomy] [--slicer-color R G B]]
 
 The heart shape model and network were built from labelmaps made by the
 ASCardio module of Synopsys Simpleware Medical, so ``simpleware`` (needs a
 Simpleware Medical installation) gives the geometry the network was trained
-on. ``nvsegment`` uses NV-Segment-CTMR (needs a CUDA GPU) and maps its heart
-labels onto the Simpleware ids; it is an approximation, and on non-contrast
-CTs NV-Segment-CTMR can return the heart as one oversized region.
+on. The others need a CUDA GPU and map their heart labels onto the Simpleware
+ids, which only approximates ASCardio: ``nvsegment`` uses NV-Segment-CTMR, whose
+heart can be one oversized region on non-contrast CTs; ``totalsegmentator`` uses
+TotalSegmentator's open ``total`` task, which labels the heart as one structure
+without chambers; ``totalsegmentator-academic`` adds TotalSegmentator's
+``heartchambers_highres`` task (myocardium and the four chambers), which needs
+a TotalSegmentator academic license (non-commercial use).
 """
 
 from __future__ import annotations
@@ -49,11 +54,15 @@ from respiratory_simulation_worker import (  # noqa: E402
     progress,
     read_ct,
     release_memory,
+    set_progress_range,
 )
 
 DEFAULT_FRAMES = 10
 DEFAULT_CYCLES_PER_MINUTE = 60.0
-SEGMENTERS = ("simpleware", "nvsegment")
+SEGMENTERS = ("simpleware", "nvsegment", "totalsegmentator", "totalsegmentator-academic")
+TOTALSEGMENTATOR_SEGMENTERS = ("totalsegmentator", "totalsegmentator-academic")
+# Segmenters that run PyTorch on the GPU.
+GPU_SEGMENTERS = ("nvsegment", *TOTALSEGMENTATOR_SEGMENTERS)
 USD_COLORS = ("slicer", "anatomy")
 # Slicer's GenericAnatomyColors heart color, used when none is given.
 SLICER_HEART_COLOR = (206 / 255, 110 / 255, 84 / 255)
@@ -98,19 +107,64 @@ NVSEGMENT_TO_SIMPLEWARE = {
     169: 6,  # heart_tissue
 }
 
+# TotalSegmentator heart ids -> the Simpleware ids the model was built from.
+# 51 is the whole heart of the 'total' task, which also remains as the heart
+# wall around the 'heartchambers_highres' structures 140-144 (myocardium and
+# the four chambers). The pulmonary artery (146) is not mapped.
+TOTALSEGMENTATOR_TO_SIMPLEWARE = {
+    142: 1,  # highres_ventricle_left
+    144: 2,  # highres_ventricle_right
+    141: 3,  # highres_atrium_left
+    61: 3,   # atrial_appendage_left
+    143: 4,  # highres_atrium_right
+    140: 5,  # highres_myocardium
+    51: 6,   # heart
+}
+# Label mapping of each segmenter that does not produce Simpleware ids itself.
+SIMPLEWARE_ID_MAPS = {
+    "nvsegment": NVSEGMENT_TO_SIMPLEWARE,
+    "totalsegmentator": TOTALSEGMENTATOR_TO_SIMPLEWARE,
+    "totalsegmentator-academic": TOTALSEGMENTATOR_TO_SIMPLEWARE,
+}
 
-def remap_nvsegment_heart(labelmap: Any) -> Any:
-    """NV-Segment-CTMR labelmap -> Simpleware-id heart labelmap (others 0)."""
+
+def remap_heart_labels(labelmap: Any, id_map: dict[int, int]) -> Any:
+    """Segmenter labelmap -> Simpleware-id heart labelmap (others 0)."""
     import itk
     import numpy as np
 
     source = itk.array_from_image(labelmap)
     heart = np.zeros(source.shape, dtype=np.uint8)
-    for nv_id, simpleware_id in NVSEGMENT_TO_SIMPLEWARE.items():
-        heart[source == nv_id] = simpleware_id
+    for source_id, simpleware_id in id_map.items():
+        heart[source == source_id] = simpleware_id
     result = itk.image_from_array(heart)
     result.CopyInformation(labelmap)
     return result
+
+
+def remap_nvsegment_heart(labelmap: Any) -> Any:
+    """NV-Segment-CTMR labelmap -> Simpleware-id heart labelmap (others 0)."""
+    return remap_heart_labels(labelmap, NVSEGMENT_TO_SIMPLEWARE)
+
+
+LICENSE_ENVIRONMENT = "MONAI_PHYSIO_TOTALSEGMENTATOR_LICENSE"
+
+
+def use_license_number(license_number: str) -> None:
+    """Make every TotalSegmentator call of MONAI-Physio pass license_number=.
+
+    MONAI-Physio imports totalsegmentator.python_api.totalsegmentator at each
+    call and does not take a license, so wrap the function it will find.
+    TotalSegmentator stores the number in its own configuration, as
+    'totalseg_set_license' does; it is kept out of the log and command lines.
+    """
+    import functools
+
+    from totalsegmentator import python_api
+
+    python_api.totalsegmentator = functools.partial(
+        python_api.totalsegmentator, license_number=license_number
+    )
 
 
 def heart_segmenter(name: str, simpleware_exe: Optional[str], log_level: int) -> Any:
@@ -125,18 +179,59 @@ def heart_segmenter(name: str, simpleware_exe: Optional[str], log_level: int) ->
             raise FileNotFoundError(
                 "Simpleware Medical was not found at "
                 f"{segmenter.simpleware_exe_path}. Set the path to "
-                "ConsoleSimplewareMedical.exe, or choose NV-Segment-CTMR."
+                "ConsoleSimplewareMedical.exe, or choose another heart segmenter."
             )
         print("Segmenting the heart with Simpleware Medical ASCardio.", flush=True)
         return segmenter
 
     import torch
 
+    label = (
+        "NV-Segment-CTMR" if name == "nvsegment" else "TotalSegmentator"
+    )
     if not torch.cuda.is_available():
         raise RuntimeError(
-            "NV-Segment-CTMR needs a CUDA GPU that the installed PyTorch "
+            f"{label} needs a CUDA GPU that the installed PyTorch "
             "supports. Pick a PyTorch build for this GPU in the setup menu."
         )
+    if name in TOTALSEGMENTATOR_SEGMENTERS:
+        from monai_physio import SegmentChestTotalSegmentator
+
+        segmenter = SegmentChestTotalSegmentator(log_level=log_level)
+        if name == "totalsegmentator-academic":
+            license_number = os.environ.get(LICENSE_ENVIRONMENT, "").strip()
+            if license_number:
+                use_license_number(license_number)
+                # TotalSegmentator checks the number itself, and stops if it
+                # is not a valid academic license.
+                segmenter.has_academic_license = True
+            else:
+                # Without a license MONAI-Physio would fall back to the heart
+                # as one structure; a run that asked for the chambers must not.
+                segmenter.set_has_academic_license(True)
+            if not segmenter.has_academic_license:
+                raise RuntimeError(
+                    "TotalSegmentator's heartchambers_highres model needs an "
+                    "academic license (free, non-commercial). Request one at "
+                    "https://backend.totalsegmentator.com/license-academic/ and "
+                    "enter it in the module's license field, or install it "
+                    "with 'totalseg_set_license -l <key>' in Slicer's Python, "
+                    "or choose TotalSegmentator without a license."
+                )
+            print(
+                "Segmenting the heart with TotalSegmentator and its academic "
+                "heartchambers_highres model. The heart model was built from "
+                "Simpleware ASCardio segmentations, so the fit is approximate.",
+                flush=True,
+            )
+        else:
+            print(
+                "Segmenting the heart with TotalSegmentator. It labels the "
+                "heart as one structure without chambers, so the fit is "
+                "approximate.",
+                flush=True,
+            )
+        return segmenter
     from monai_physio import SegmentNVSegmentCTMRI
 
     print(
@@ -201,7 +296,8 @@ def run(
     phases = PhaseProgress()
     MONAIPhysioBase.set_progress_callback(phases)
     if phase != "predict":
-        # Fails without Simpleware or a usable GPU, so check before downloading.
+        # Fails without Simpleware, a usable GPU or a license, so check before
+        # downloading.
         segmenter = heart_segmenter(segmenter_name, simpleware_exe, log_level)
 
         progress(1, "Loading the CT and pretrained network")
@@ -222,8 +318,10 @@ def run(
         segmentation = segmenter.segment(patient_image)["labelmap"]
         del segmenter
         release_memory()
-        if segmenter_name == "nvsegment":
-            heart_labelmap = remap_nvsegment_heart(segmentation)
+        if segmenter_name in SIMPLEWARE_ID_MAPS:
+            heart_labelmap = remap_heart_labels(
+                segmentation, SIMPLEWARE_ID_MAPS[segmenter_name]
+            )
         else:
             heart_labelmap = segmentation
         heart_array = itk.array_from_image(heart_labelmap)
@@ -395,12 +493,16 @@ def main(argv: Optional[list[str]] = None) -> None:
     # Internal: the step a child process runs (see fit_in_child_process).
     parser.add_argument("--phase", choices=("fit", "predict", "all"),
                         help=argparse.SUPPRESS)
+    parser.add_argument("--progress-range", type=float, nargs=2,
+                        metavar=("LOW", "HIGH"), help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.progress_range:
+        set_progress_range(*args.progress_range)
     if args.phase == "fit":
         # The parent probed the GPU; CUDA_VISIBLE_DEVICES is inherited.
         exit_with_parent()
     else:
-        if args.segmenter == "nvsegment":
+        if args.segmenter in GPU_SEGMENTERS:
             gpu = gpu_status()
             print(f"PyTorch device: {gpu}", flush=True)
             if gpu.startswith("unsupported"):

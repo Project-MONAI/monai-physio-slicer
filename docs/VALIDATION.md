@@ -1,6 +1,9 @@
 # Validation status
 
-Release **2026.11.1**, validated on 2026-11-05.
+Release **2026.11.1**, validated on 2026-11-05. The cardiac and combined
+simulations, the TotalSegmentator heart segmenters and the module's rename from
+`MONAIPhysioRespiratorySimulation` to `MONAIPhysioSimulation` came after that
+validation: see [Not yet validated](#not-yet-validated).
 
 ## Environment
 
@@ -22,7 +25,7 @@ All checks passed in all three Slicer releases.
 | **Set up MONAI-Physio in Slicer...** on a fresh Slicer, PyTorch 2.14.1+cu132 | pass (6.4 min) | pass (4.8 min) | pass (6.0 min) |
 | Both modules register under **Simulation**; sample data registered; MONAI-Physio version accepted | pass | pass | pass |
 | MONAIPhysioExportUSD self-test | pass | pass | pass |
-| MONAIPhysioRespiratorySimulation self-test | pass | pass | pass |
+| MONAIPhysioRespiratorySimulation self-test (now MONAIPhysioSimulation) | pass | pass | pass |
 | USD export, all 88 sample models, surface: 88 meshes, meters, Y-up | pass (26 s) | pass (43 s) | pass (27 s) |
 | USD export, one lung lobe, tetrahedra 4 mm: TetMesh, GPU | pass (18 s) | pass (22 s) | pass (59 s) |
 | Respiratory simulation of the sample CT, 10 stages, animated USD and 4D-CT: 12 VTP surfaces, 10 CT volumes, USD time codes 0-9, both sequences loaded | pass (9.0 min) | pass (10.0 min, first run incl. downloads) | pass (outputs in 9 min; 26 min until the worker exited, see below) |
@@ -69,7 +72,7 @@ each Slicer release, run three sessions in order, setting the phase each time:
 set MONAI_PHYSIO_VALIDATION_OUTPUT=C:\tmp\slicer-validation\5.12.4
 set MONAI_PHYSIO_VALIDATION_PHASE=setup
 "%LOCALAPPDATA%\slicer.org\3D Slicer 5.12.4\Slicer.exe" --no-splash --disable-settings ^
-  --additional-module-paths MONAIPhysioExportUSD MONAIPhysioRespiratorySimulation ^
+  --additional-module-paths MONAIPhysioExportUSD MONAIPhysioSimulation ^
   --python-script tools\slicer_validation.py
 rem then MONAI_PHYSIO_VALIDATION_PHASE=test, and finally
 rem MONAI_PHYSIO_VALIDATION_PHASE=cpu with CUDA_VISIBLE_DEVICES=-1
@@ -88,6 +91,17 @@ and does not install MONAI-Physio.
 
 ## Not yet validated
 
+- The cardiac and the combined respiratory and cardiac simulations, in Slicer
+  or elsewhere on real data, with any heart segmenter, and the
+  TotalSegmentator and TotalSegmentator `heartchambers_highres` (academic
+  license) heart segmenters. Checked so far outside Slicer: `python -m pytest
+  tests`, which covers the workers' arguments, label mappings, the frame grid
+  of the combined simulation, and the combined surfaces, CT and USD on a
+  synthetic chest with constant displacement fields standing in for the
+  pretrained networks. The module's widget was only exercised against stub Qt
+  and Slicer modules. [`tools/slicer_validation.py`](../tools/slicer_validation.py)
+  runs only the respiratory simulation.
+- The memory, GPU memory, time and disk use of the combined simulation.
 - End-to-end workflows on macOS and Linux.
 - GPUs other than the one above, including GPUs with less than 16 GB.
 - Visual comparison of exported USD appearance in Omniverse applications.

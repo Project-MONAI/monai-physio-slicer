@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Scripted 3D Slicer module simulating respiratory lung motion or cardiac
-heart motion from one CT."""
+"""Scripted 3D Slicer module simulating respiratory lung motion, cardiac heart
+motion, or both together from one CT."""
 
 from __future__ import annotations
 
@@ -48,42 +48,37 @@ def register_sample_data() -> None:
         category="Simulation",
         thumbnailFileName=str(
             Path(__file__).parent
-            / "Resources/Icons/MONAIPhysioRespiratorySimulation.png"
+            / "Resources/Icons/MONAIPhysioSimulation.png"
         ),
         **CHEST_CT,
     )
 
 
-SETTINGS ="MONAIPhysio/respiratorySimulation/"
-DEFAULT_FOLDER = Path.home() / "MONAIPhysioRespiratorySimulation"
+SETTINGS = "MONAIPhysio/simulation/"
+# Environment variable the cardiac worker reads the TotalSegmentator license from
+# (cardiac_simulation_worker.LICENSE_ENVIRONMENT; the worker imports torch, so
+# it is not imported here).
+LICENSE_ENVIRONMENT = "MONAI_PHYSIO_TOTALSEGMENTATOR_LICENSE"
+DEFAULT_FOLDER = Path.home() / "MONAIPhysioSimulation"
 # Slicer's GenericAnatomyColors lung and heart colors, if the color table is
 # unavailable.
 LUNG_COLOR = (197 / 255, 165 / 255, 145 / 255)
 HEART_COLOR = (206 / 255, 110 / 255, 84 / 255)
 
-# What differs between the two simulations. "rate_setting" keeps the
-# respiratory rate under its original settings key.
-SIMULATIONS: dict[str, dict[str, Any]] = {
+# What differs between the organs. "rate_setting" keeps the respiratory rate
+# under its original settings key.
+ORGANS: dict[str, dict[str, Any]] = {
     "respiratory": {
-        "label": "Respiratory (lungs)",
-        "worker": "respiratory_simulation_worker.py",
         "weights": "physicsnemo_mgn_lung_motion",
         "network": "lung-motion",
         "color_name": "left_lung",
         "color": LUNG_COLOR,
         "default_rate": 12.0,
         "rate_setting": "cyclesPerMinute",
-        "rate_label": "Breaths per minute",
+        "rate_label": "Respirations per minute",
         "surfaces": "Lung surfaces",
-        "images": "Lung 4D-CT",
-        "browser": "Respiratory motion",
-        "stage": "respiratory stage",
-        "usd_suffix": "respiration",
-        "organ": "lung",
     },
     "cardiac": {
-        "label": "Cardiac (heart)",
-        "worker": "cardiac_simulation_worker.py",
         "weights": "physicsnemo_mgn_duke_heart_motion",
         "network": "heart-motion",
         "color_name": "heart",
@@ -92,64 +87,110 @@ SIMULATIONS: dict[str, dict[str, Any]] = {
         "rate_setting": "cardiacCyclesPerMinute",
         "rate_label": "Beats per minute",
         "surfaces": "Heart surfaces",
+    },
+}
+# The simulations: which organs move, and their worker, outputs and defaults.
+# "frames_setting" is the settings key of the simulation's frame count.
+SIMULATIONS: dict[str, dict[str, Any]] = {
+    "respiratory": {
+        "worker": "respiratory_simulation_worker.py",
+        "organs": ("respiratory",),
+        "images": "Lung 4D-CT",
+        "browser": "Respiratory motion",
+        "stage": "respiratory stage",
+        "usd_suffix": "respiration",
+        "frames_setting": "respiratoryFrames",
+        "default_frames": 10,
+        "max_frames": 50,
+    },
+    "cardiac": {
+        "worker": "cardiac_simulation_worker.py",
+        "organs": ("cardiac",),
         "images": "Heart 4D-CT",
         "browser": "Cardiac motion",
         "stage": "cardiac stage",
         "usd_suffix": "heartbeat",
-        "organ": "heart",
+        "frames_setting": "cardiacFrames",
+        "default_frames": 10,
+        "max_frames": 50,
+    },
+    "combined": {
+        "worker": "combined_simulation_worker.py",
+        "organs": ("respiratory", "cardiac"),
+        "images": "Lung and heart 4D-CT",
+        "browser": "Respiratory and cardiac motion",
+        "stage": "breathing cycle fraction",
+        "usd_suffix": "simulation",
+        "frames_setting": "combinedFrames",
+        "default_frames": 40,
+        "max_frames": 200,
     },
 }
 HEART_SEGMENTERS = (
     ("simpleware", "Simpleware Medical ASCardio (trained on)"),
     ("nvsegment", "NV-Segment-CTMR (approximate)"),
+    ("totalsegmentator", "TotalSegmentator (approximate, no chambers)"),
+    (
+        "totalsegmentator-academic",
+        "TotalSegmentator heartchambers_highres (academic license)",
+    ),
 )
 
 
-class MONAIPhysioRespiratorySimulation(ScriptedLoadableModule):
+class MONAIPhysioSimulation(ScriptedLoadableModule):
     """Register the module in Slicer's Simulation category."""
 
     def __init__(self, parent: Any) -> None:
         super().__init__(parent)
-        parent.title = "MONAI-Physio Respiratory and Cardiac Simulation"
+        parent.title = "MONAI-Physio Simulation"
         parent.categories = ["Simulation"]
         parent.contributors = ["Stephen Aylward"]
         parent.dependencies = []
         parent.icon = qt.QIcon(str(
             Path(__file__).parent
-            / "Resources/Icons/MONAIPhysioRespiratorySimulation.png"
+            / "Resources/Icons/MONAIPhysioSimulation.png"
         ))
         parent.helpText = (
-            "Simulates respiratory lung motion or cardiac heart motion for a "
-            "chest CT loaded in Slicer, following MONAI-Physio's tutorial 0 "
-            "notebooks. Respiratory: segments the lung lobes with "
+            "Simulates physiological motion for a chest CT loaded in Slicer, "
+            "following MONAI-Physio's tutorial 0 notebooks and tutorial 13: "
+            "respiratory lung motion, cardiac heart motion, or both together on "
+            "the one CT, as chosen by the Cardiac motion and Lung motion "
+            "checkboxes. Respiratory: segments the lung lobes with "
             "NV-Segment-CTMR (needs a CUDA GPU), fits a lung shape model and "
             "predicts a breathing cycle with a pretrained network. Cardiac: "
             "segments the heart with Simpleware Medical ASCardio (a separate "
-            "commercial install, the segmenter the heart model was built from) "
-            "or, approximately, with NV-Segment-CTMR, fits the Duke heart shape "
-            "model and predicts a heartbeat with a pretrained network. Writes "
-            "the surfaces (VTP/) and optionally a warped 4D-CT (CT/) and an "
-            "animated USD to one output folder; results load as Slicer "
-            "sequences.\n\n"
+            "commercial install, the segmenter the heart model was built from), "
+            "TotalSegmentator (free, labels the heart without chambers) or "
+            "TotalSegmentator's heartchambers_highres model (needs a "
+            "TotalSegmentator academic license), or, approximately, with "
+            "NV-Segment-CTMR; fits the Duke heart shape model and predicts a "
+            "heartbeat with a pretrained network. Respiratory and cardiac: "
+            "does both and composes the two motions in one animation, with the "
+            "heart beating independently of the breath. Writes the surfaces "
+            "(VTP/) and optionally a warped 4D-CT (CT/) and an animated USD to "
+            "one output folder; results load as Slicer sequences.\n\n"
             "Requirements: a CUDA GPU supported by the installed PyTorch, "
             "with 16 GB or more of memory (about 15 GB used in testing), and "
             "about 40 GB of free system memory (RAM plus page file) for a "
             "512x512 chest CT: the lung shape-model fit peaked at 37 GB and "
-            "the cardiac simulation at 24 GB in testing.\n\n"
+            "the cardiac simulation at 24 GB in testing. The combined "
+            "simulation runs the two fits one after the other, and its 4D-CT "
+            "needs disk space for every frame.\n\n"
             "Downloads: 'Set up MONAI-Physio in Slicer...' asks first, then "
             "installs PyTorch, torch-scatter and MONAI-Physio into Slicer's "
             "Python (several GB). The first run of each simulation also "
-            "downloads its pretrained network (into "
-            "~/.monai_physio/network_weights, after asking), and NV-Segment-CTMR "
-            "(about 870 MB, from Hugging Face) when it is used, so it is much "
-            "slower than later runs. 'Download sample' fetches an 89 MB chest "
-            "CT. Nothing else is downloaded or sent."
+            "downloads its pretrained networks (into "
+            "~/.monai_physio/network_weights, after asking), NV-Segment-CTMR "
+            "(about 870 MB, from Hugging Face) and the TotalSegmentator "
+            "models when they are used, so it is much slower than later runs. "
+            "'Download sample' fetches an 89 MB chest CT. Nothing else is "
+            "downloaded or sent."
         )
         parent.acknowledgementText = "Built on MONAI-Physio, 3D Slicer and OpenUSD."
         slicer.app.connect("startupCompleted()", register_sample_data)
 
 
-class MONAIPhysioRespiratorySimulationLogic(ScriptedLoadableModuleLogic):
+class MONAIPhysioSimulationLogic(ScriptedLoadableModuleLogic):
     """Worker command line and loading of the results into the scene."""
 
     @staticmethod
@@ -165,14 +206,16 @@ class MONAIPhysioRespiratorySimulationLogic(ScriptedLoadableModuleLogic):
 
     @staticmethod
     def weights_present(weights_dir: Path, simulation: str = "respiratory") -> bool:
-        return (
-            weights_dir / SIMULATIONS[simulation]["weights"] / "mgn_stage_model.pt"
-        ).exists()
+        """Whether the networks of every organ the simulation moves are present."""
+        return all(
+            (weights_dir / ORGANS[organ]["weights"] / "mgn_stage_model.pt").exists()
+            for organ in SIMULATIONS[simulation]["organs"]
+        )
 
     @staticmethod
-    def anatomy_color(simulation: str = "respiratory") -> tuple[float, float, float]:
+    def anatomy_color(organ: str = "respiratory") -> tuple[float, float, float]:
         """Organ color from Slicer's GenericAnatomyColors table."""
-        spec = SIMULATIONS[simulation]
+        spec = ORGANS[organ]
         table = slicer.mrmlScene.GetFirstNodeByName("GenericAnatomyColors")
         if table is not None:
             index = table.GetColorIndexByName(spec["color_name"])
@@ -184,7 +227,7 @@ class MONAIPhysioRespiratorySimulationLogic(ScriptedLoadableModuleLogic):
     @staticmethod
     def lung_color() -> tuple[float, float, float]:
         """Lung color from Slicer's GenericAnatomyColors table."""
-        return MONAIPhysioRespiratorySimulationLogic.anatomy_color("respiratory")
+        return MONAIPhysioSimulationLogic.anatomy_color("respiratory")
 
     @staticmethod
     def write_volume(volume: Any, path: Path) -> None:
@@ -211,7 +254,12 @@ class MONAIPhysioRespiratorySimulationLogic(ScriptedLoadableModuleLogic):
         simulation: str = "respiratory",
         heart_segmenter: str = "simpleware",
         simpleware_exe: Optional[str] = None,
+        heart_color: tuple[float, float, float] = HEART_COLOR,
+        cardiac_cycles_per_minute: float = 60.0,
     ) -> list[str]:
+        """Worker command line. For the combined simulation cycles_per_minute is
+        the breathing rate and cardiac_cycles_per_minute the heart rate; the
+        slicer_color is then the lung color and heart_color the heart's."""
         worker_name = SIMULATIONS[simulation]["worker"]
         worker = (
             Path(__file__).resolve().parent.parent / "MONAIPhysioExportUSD"
@@ -237,10 +285,18 @@ class MONAIPhysioRespiratorySimulationLogic(ScriptedLoadableModuleLogic):
         arguments.extend([
             "--frames", str(frames), "--cycles-per-minute", f"{cycles_per_minute:g}",
         ])
-        if simulation == "cardiac":
+        if "cardiac" in SIMULATIONS[simulation]["organs"]:
             arguments.extend(["--segmenter", heart_segmenter])
             if heart_segmenter == "simpleware" and simpleware_exe:
                 arguments.extend(["--simpleware-exe", simpleware_exe])
+        if simulation == "combined":
+            arguments.extend([
+                "--cardiac-cycles-per-minute", f"{cardiac_cycles_per_minute:g}",
+            ])
+            if usd_dir is not None:
+                arguments.extend(
+                    ["--slicer-heart-color", *(f"{c:.6g}" for c in heart_color)]
+                )
         return arguments
 
     @staticmethod
@@ -292,32 +348,46 @@ class MONAIPhysioRespiratorySimulationLogic(ScriptedLoadableModuleLogic):
         self, result: dict[str, Any],
         color: tuple[float, float, float] = LUNG_COLOR,
         simulation: str = "respiratory",
+        heart_color: tuple[float, float, float] = HEART_COLOR,
     ) -> list[Any]:
-        """Build a surface sequence, and a CT sequence if one was written,
-        under one browser. Returns the created nodes so a rerun can replace
-        them."""
+        """Build a surface sequence per organ, and a CT sequence if one was
+        written, under one browser. The color is the first organ's, the
+        heart_color the heart's in the combined simulation. Returns the created
+        nodes so a rerun can replace them."""
         spec = SIMULATIONS[simulation]
         scene = slicer.mrmlScene
         stages = result["stages"]
-        surfaces = scene.AddNewNodeByClass("vtkMRMLSequenceNode", spec["surfaces"])
-        surfaces.SetIndexName(spec["stage"])
-        surfaces.SetIndexUnit("")
-        for stage, path in zip(stages, result["surfaces"]):
-            model = slicer.util.loadModel(path)
-            surfaces.SetDataNodeAtValue(model, f"{stage:g}")
-            self._discard(model)
+        organ_surfaces = [
+            (ORGANS[spec["organs"][0]]["surfaces"], result["surfaces"], color)
+        ]
+        if result.get("heart_surfaces"):
+            organ_surfaces.append(
+                (ORGANS["cardiac"]["surfaces"], result["heart_surfaces"], heart_color)
+            )
         browser = scene.AddNewNodeByClass(
             "vtkMRMLSequenceBrowserNode", spec["browser"]
         )
-        browser.SetAndObserveMasterSequenceNodeID(surfaces.GetID())
+        created: list[Any] = [browser]
+        for name, paths, organ_color in organ_surfaces:
+            surfaces = scene.AddNewNodeByClass("vtkMRMLSequenceNode", name)
+            surfaces.SetIndexName(spec["stage"])
+            surfaces.SetIndexUnit("")
+            for stage, path in zip(stages, paths):
+                model = slicer.util.loadModel(path)
+                surfaces.SetDataNodeAtValue(model, f"{stage:g}")
+                self._discard(model)
+            if len(created) == 1:
+                browser.SetAndObserveMasterSequenceNodeID(surfaces.GetID())
+            else:
+                browser.AddSynchronizedSequenceNodeID(surfaces.GetID())
+            surface_proxy = browser.GetProxyNode(surfaces)
+            if surface_proxy is not None and surface_proxy.GetDisplayNode() is not None:
+                surface_proxy.GetDisplayNode().SetColor(*organ_color)
+            created += [surfaces, surface_proxy]
         # Play back at the simulated rate, cycle after cycle.
         if result.get("frames_per_second"):
             browser.SetPlaybackRateFps(float(result["frames_per_second"]))
         browser.SetPlaybackLooped(True)
-        surface_proxy = browser.GetProxyNode(surfaces)
-        if surface_proxy is not None and surface_proxy.GetDisplayNode() is not None:
-            surface_proxy.GetDisplayNode().SetColor(*color)
-        created = [browser, surfaces, surface_proxy]
         if result.get("images"):
             images = scene.AddNewNodeByClass("vtkMRMLSequenceNode", spec["images"])
             images.SetIndexName(spec["stage"])
@@ -336,12 +406,28 @@ class MONAIPhysioRespiratorySimulationLogic(ScriptedLoadableModuleLogic):
         return created
 
 
-class MONAIPhysioRespiratorySimulationWidget(ScriptedLoadableModuleWidget):
+class _Row:
+    """A form row's label and field, enabled together."""
+
+    def __init__(self, *widgets: Any) -> None:
+        self.widgets = widgets
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.widgets[0].enabled)
+
+    @enabled.setter
+    def enabled(self, on: bool) -> None:
+        for widget in self.widgets:
+            widget.enabled = on
+
+
+class MONAIPhysioSimulationWidget(ScriptedLoadableModuleWidget):
     """Run the worker asynchronously, then load its results."""
 
     def setup(self) -> None:
         super().setup()
-        self.logic = MONAIPhysioRespiratorySimulationLogic()
+        self.logic = MONAIPhysioSimulationLogic()
         self.helper = MONAIPhysioHelper()
         self.helper.done_message = "Done. Results are loaded as sequences."
         self.helper.on_finished = self._run_finished
@@ -349,28 +435,19 @@ class MONAIPhysioRespiratorySimulationWidget(ScriptedLoadableModuleWidget):
         self.work: Optional[tempfile.TemporaryDirectory[str]] = None
         self.vtp_dir: Optional[Path] = None
         self.color = LUNG_COLOR
-        self.run_simulation = "respiratory"
+        self.heart_color = HEART_COLOR
+        self.run_simulation = "cardiac"
+        self.own_cardiac_frames: Optional[int] = None
         self.helper.build_header(self.layout, with_models=False)
 
         form = self.helper.section(self.layout, "Input")
-        self.simulation = qt.QComboBox()
-        for key, spec in SIMULATIONS.items():
-            self.simulation.addItem(spec["label"], key)
-        self.simulation.toolTip = (
-            "Respiratory: lung motion over a breathing cycle. Cardiac: heart "
-            "motion over a heartbeat."
-        )
-        self.simulation.currentIndex = max(
-            0, self.simulation.findData(self._setting("simulation", "respiratory"))
-        )
-        form.addRow("Simulation", self.simulation)
         self.volume = slicer.qMRMLNodeComboBox()
         self.volume.nodeTypes = ["vtkMRMLScalarVolumeNode"]
         self.volume.addEnabled = False
         self.volume.removeEnabled = False
         self.volume.noneEnabled = False
         self.volume.toolTip = (
-            "Chest CT, loaded in Slicer, whose lungs or heart are simulated. "
+            "Chest CT, loaded in Slicer, whose heart and/or lungs are simulated. "
             "NV-Segment-CTMR, used for the lungs and optionally for the heart, "
             "needs a CUDA GPU, downloads its weights once (about 870 MB) and is "
             "licensed for non-commercial research use only."
@@ -387,22 +464,73 @@ class MONAIPhysioRespiratorySimulationWidget(ScriptedLoadableModuleWidget):
         row.addWidget(download)
         form.addRow("Chest CT", row)
 
+        both_tip = (
+            "With cardiac and lung motion both enabled, the sequence covers one "
+            "breath and a whole number of heartbeats, as in MONAI-Physio's "
+            "tutorial 13 (the heart beats independently of the breath)."
+        )
+        form = self.helper.section(self.layout, "Cardiac motion")
+        self.cardiac_enabled = qt.QCheckBox("Simulate cardiac motion (heart)")
+        self.cardiac_enabled.checked = self._setting("cardiacEnabled", "true") == "true"
+        self.cardiac_enabled.toolTip = (
+            "Segment and fit the heart and predict a heartbeat with the "
+            "pretrained heart-motion network. " + both_tip
+        )
+        form.addRow(self.cardiac_enabled)
+        self.cardiac_frames = qt.QSpinBox()
+        cardiac_spec = SIMULATIONS["cardiac"]
+        self.cardiac_frames.setRange(2, cardiac_spec["max_frames"])
+        self.cardiac_frames.value = min(
+            int(self._setting(
+                cardiac_spec["frames_setting"], str(cardiac_spec["default_frames"])
+            )),
+            cardiac_spec["max_frames"],
+        )
+        self.cardiac_frames.toolTip = (
+            "Stages simulated over one heartbeat (at most "
+            f"{cardiac_spec['max_frames']}: MONAI-Physio names stage files in "
+            "0.01 steps). With lung motion also enabled this is worked out from "
+            "the lung frames and the two rates instead: one breath holds a "
+            "whole number of heartbeats."
+        )
+        self.cardiac_widgets = [
+            self._indented_row(form, "Frames per heartbeat", self.cardiac_frames)
+        ]
+        self.cardiac_rate = qt.QDoubleSpinBox()
+        self.cardiac_rate.setRange(1.0, 240.0)
+        self.cardiac_rate.decimals = 1
+        self.cardiac_rate.value = self._rate_setting("cardiac")
+        self.cardiac_rate.toolTip = (
+            "Heart rate. With lung motion also enabled, one sequence covers one "
+            "breath, so the heart rate is rounded to a whole number of beats "
+            "per breath."
+        )
+        self.cardiac_widgets.append(
+            self._indented_row(form, ORGANS["cardiac"]["rate_label"], self.cardiac_rate)
+        )
         self.heart_segmenter = qt.QComboBox()
         for key, label in HEART_SEGMENTERS:
             self.heart_segmenter.addItem(label, key)
         self.heart_segmenter.toolTip = (
             "The heart shape model and network were built from Simpleware "
             "Medical ASCardio segmentations, so Simpleware gives the geometry "
-            "they expect (needs a Simpleware Medical installation). "
-            "NV-Segment-CTMR is free for research use and needs a CUDA GPU, "
-            "but its heart labels only approximate ASCardio's and on "
-            "non-contrast CTs it can return the heart as one oversized region."
+            "they expect (needs a Simpleware Medical installation). The others "
+            "need a CUDA GPU and only approximate ASCardio's labels. "
+            "NV-Segment-CTMR is free for research use, but on non-contrast CTs "
+            "it can return the heart as one oversized region. TotalSegmentator "
+            "is free and labels the heart as one structure without chambers, so "
+            "the fitted heart includes their cavities. TotalSegmentator "
+            "heartchambers_highres separates the myocardium and the four "
+            "chambers; it needs a TotalSegmentator academic license (free, "
+            "non-commercial) installed with 'totalseg_set_license', and the run "
+            "stops if none is found."
         )
         self.heart_segmenter.currentIndex = max(
             0, self.heart_segmenter.findData(self._setting("heartSegmenter", "simpleware"))
         )
-        self.heart_segmenter_label = qt.QLabel("Heart segmenter")
-        form.addRow(self.heart_segmenter_label, self.heart_segmenter)
+        self.cardiac_widgets.append(
+            self._indented_row(form, "Heart segmenter", self.heart_segmenter)
+        )
         self.simpleware_exe = qt.QLineEdit()
         self.simpleware_exe.text = self._setting("simplewareExecutable", "")
         self.simpleware_exe.placeholderText = (
@@ -423,29 +551,52 @@ class MONAIPhysioRespiratorySimulationWidget(ScriptedLoadableModuleWidget):
         row.addWidget(self.simpleware_exe)
         row.addWidget(browse_exe)
         self.simpleware_label = qt.QLabel("Simpleware executable")
-        self.simpleware_label.indent = 20
+        self.simpleware_label.indent = 40
         form.addRow(self.simpleware_label, self.simpleware_row)
-
-        self.frames = qt.QSpinBox()
-        self.frames.setRange(2, 50)
-        self.frames.value = int(self._setting("frames", "10"))
-        self.frames.toolTip = (
-            "Stages simulated over one breathing or cardiac cycle (at most 50: "
-            "MONAI-Physio names stage files in 0.01 steps)"
+        self.license_number = qt.QLineEdit()
+        self.license_number.placeholderText = "aca_XXXXXXXXXXXXXX (optional)"
+        self.license_number.echoMode = qt.QLineEdit.Password
+        self.license_number.toolTip = (
+            "Your TotalSegmentator academic license number. Optional: leave it "
+            "empty if one is already installed ('totalseg_set_license'). When "
+            "entered, it is passed to TotalSegmentator as license_number, which "
+            "also stores it in TotalSegmentator's configuration, so it is "
+            "needed only once. It is not saved by this module, shown in the log "
+            "or put on a command line."
         )
-        form.addRow("Frames per cycle", self.frames)
+        self.license_label = qt.QLabel("TotalSegmentator license")
+        self.license_label.indent = 40
+        form.addRow(self.license_label, self.license_number)
+        # Label and field of each, shown only for the segmenter that uses them
+        # (the last four of cardiac_widgets).
+        self.cardiac_widgets.extend([
+            self.simpleware_label, self.simpleware_row,
+            self.license_label, self.license_number,
+        ])
+
+        form = self.helper.section(self.layout, "Lung motion")
+        self.lung_enabled = qt.QCheckBox("Simulate lung motion (respiration)")
+        self.lung_enabled.checked = self._setting("lungEnabled", "false") == "true"
+        self.lung_enabled.toolTip = (
+            "Segment the lung lobes with NV-Segment-CTMR, fit a lung shape model "
+            "and predict a breathing cycle with the pretrained lung-motion "
+            "network. " + both_tip
+        )
+        form.addRow(self.lung_enabled)
+        self.lung_frames = qt.QSpinBox()
+        self.lung_frames_key = self._lung_frames_key()
+        self._show_lung_frames()
+        self.lung_widgets = [
+            self._indented_row(form, "Frames per breath", self.lung_frames)
+        ]
         self.cycles = qt.QDoubleSpinBox()
         self.cycles.setRange(1.0, 240.0)
         self.cycles.decimals = 1
-        self.cycles.toolTip = (
-            "Breathing or heart rate; sets the USD and sequence playback speed"
+        self.cycles.value = self._rate_setting("respiratory")
+        self.cycles.toolTip = "Breathing rate; sets the USD and sequence playback speed"
+        self.lung_widgets.append(
+            self._indented_row(form, ORGANS["respiratory"]["rate_label"], self.cycles)
         )
-        self.cycles_label = qt.QLabel()
-        form.addRow(self.cycles_label, self.cycles)
-        self.fps_label = qt.QLabel()
-        form.addRow("Playback", self.fps_label)
-        self.frames.valueChanged.connect(self._update_fps)
-        self.cycles.valueChanged.connect(self._update_fps)
 
         form = self.helper.section(self.layout, "Output")
         self.output = qt.QLineEdit()
@@ -483,8 +634,8 @@ class MONAIPhysioRespiratorySimulationWidget(ScriptedLoadableModuleWidget):
         self.usd_colors.addItem("Slicer colors", "slicer")
         self.usd_colors.addItem("MONAI-Physio anatomy materials", "anatomy")
         self.usd_colors.toolTip = (
-            "Slicer: the organ color from Slicer's GenericAnatomyColors table. "
-            "Anatomy: MONAI-Physio's lung or heart OmniSurface material."
+            "Slicer: each organ's color from Slicer's GenericAnatomyColors table. "
+            "Anatomy: MONAI-Physio's lung and heart OmniSurface materials."
         )
         self.usd_colors.currentIndex = max(
             0, self.usd_colors.findData(self._setting("usdColors", "slicer"))
@@ -500,34 +651,48 @@ class MONAIPhysioRespiratorySimulationWidget(ScriptedLoadableModuleWidget):
             "the warped CTs"
         )
         self._sub_row(form, "4D-CT subfolder name", self.ct_folder, self.ct_enabled)
+        self.fps_label = qt.QLabel()
+        form.addRow("Playback", self.fps_label)
 
         self.helper.build_footer(self.layout)
         self.helper.apply_button.clicked.connect(self._run)
 
-        self.shown_simulation = self._simulation()
-        self.cycles.value = self._rate_setting(self.shown_simulation)
-        self.simulation.currentIndexChanged.connect(self._simulation_changed)
+        self.cardiac_enabled.toggled.connect(self._mode_changed)
+        self.lung_enabled.toggled.connect(self._mode_changed)
         self.heart_segmenter.currentIndexChanged.connect(self._update_simulation_ui)
-        self.frames.valueChanged.connect(self._update_simulation_ui)
+        self.lung_frames.valueChanged.connect(self._update_simulation_ui)
+        self.cycles.valueChanged.connect(self._update_simulation_ui)
+        self.cardiac_rate.valueChanged.connect(self._update_simulation_ui)
         self._update_simulation_ui()
-        self._update_fps()
 
     @staticmethod
-    def _sub_row(form: Any, label: str, field: Any, checkbox: Any) -> None:
-        """Add a row indented under its checkbox, enabled only while checked."""
+    def _indented_row(form: Any, label: str, field: Any) -> Any:
+        """Add a row indented under its section's checkbox; returns the
+        widgets to enable together (the label and the field)."""
         text = qt.QLabel(label)
         text.indent = 20
         form.addRow(text, field)
-        for widget in (text, field):
-            checkbox.toggled.connect(widget.setEnabled)
-            widget.enabled = checkbox.checked
+        return _Row(text, field)
+
+    @classmethod
+    def _sub_row(cls, form: Any, label: str, field: Any, checkbox: Any) -> None:
+        """Add a row indented under its checkbox, enabled only while checked."""
+        row = cls._indented_row(form, label, field)
+        checkbox.toggled.connect(lambda on: setattr(row, "enabled", on))
+        row.enabled = checkbox.checked
 
     @staticmethod
     def _setting(key: str, default: str) -> str:
         return str(qt.QSettings().value(SETTINGS + key, default))
 
-    def _simulation(self) -> str:
-        return self.simulation.itemData(self.simulation.currentIndex) or "respiratory"
+    def _simulation(self) -> Optional[str]:
+        """Which simulation the two checkboxes select; None when neither."""
+        cardiac, lung = self.cardiac_enabled.checked, self.lung_enabled.checked
+        if cardiac and lung:
+            return "combined"
+        if cardiac:
+            return "cardiac"
+        return "respiratory" if lung else None
 
     def _heart_segmenter(self) -> str:
         return (
@@ -535,33 +700,76 @@ class MONAIPhysioRespiratorySimulationWidget(ScriptedLoadableModuleWidget):
             or "simpleware"
         )
 
-    def _rate_setting(self, simulation: str) -> float:
-        spec = SIMULATIONS[simulation]
+    def _rate_setting(self, organ: str) -> float:
+        spec = ORGANS[organ]
         return float(self._setting(spec["rate_setting"], f"{spec['default_rate']:g}"))
 
-    def _simulation_changed(self, *args: Any) -> None:
-        """Keep each simulation's own rate when switching between them."""
-        previous = SIMULATIONS[self.shown_simulation]
-        qt.QSettings().setValue(
-            SETTINGS + previous["rate_setting"], f"{self.cycles.value:g}"
+    def _lung_frames_key(self) -> str:
+        """Simulation whose frame count the lung frames show: its own, or the
+        combined one (over a breath holding whole heartbeats)."""
+        both = self.cardiac_enabled.checked and self.lung_enabled.checked
+        return "combined" if both else "respiratory"
+
+    def _show_lung_frames(self) -> None:
+        """Show the frame range and saved frame count of the lung frames."""
+        spec = SIMULATIONS[self.lung_frames_key]
+        self.lung_frames.setRange(2, spec["max_frames"])
+        self.lung_frames.value = min(
+            int(self._setting(spec["frames_setting"], str(spec["default_frames"]))),
+            spec["max_frames"],
         )
-        self.shown_simulation = self._simulation()
-        self.cycles.value = self._rate_setting(self.shown_simulation)
+        self.lung_frames.toolTip = (
+            "Frames over one breath, holding a whole number of heartbeats; the "
+            f"heart needs at least two frames per beat (at most {spec['max_frames']})"
+            if self.lung_frames_key == "combined" else
+            "Stages simulated over one breathing cycle (at most "
+            f"{spec['max_frames']}: MONAI-Physio names stage files in 0.01 steps)"
+        )
+
+    def _mode_changed(self, *args: Any) -> None:
+        """Keep each simulation's own lung frame count when the checkboxes
+        switch between them."""
+        qt.QSettings().setValue(
+            SETTINGS + SIMULATIONS[self.lung_frames_key]["frames_setting"],
+            str(self.lung_frames.value),
+        )
+        self.lung_frames_key = self._lung_frames_key()
+        self._show_lung_frames()
         self._update_simulation_ui()
 
     def _update_simulation_ui(self, *args: Any) -> None:
-        spec = SIMULATIONS[self._simulation()]
-        cardiac = self._simulation() == "cardiac"
-        for widget in (self.heart_segmenter_label, self.heart_segmenter):
-            widget.visible = cardiac
-        simpleware = cardiac and self._heart_segmenter() == "simpleware"
-        for widget in (self.simpleware_label, self.simpleware_row):
+        cardiac, lung = self.cardiac_enabled.checked, self.lung_enabled.checked
+        for widget in self.cardiac_widgets:
+            widget.enabled = cardiac
+        for widget in self.lung_widgets:
+            widget.enabled = lung
+        simpleware = self._heart_segmenter() == "simpleware"
+        licensed = self._heart_segmenter() == "totalsegmentator-academic"
+        for widget in self.cardiac_widgets[-4:-2]:
             widget.visible = simpleware
-        self.cycles_label.text = spec["rate_label"]
-        self.usd_name.placeholderText = f"<CT name>_{spec['usd_suffix']}.usd"
+        for widget in self.cardiac_widgets[-2:]:
+            widget.visible = licensed
+        # With both organs the frames per heartbeat follow from the lung frames
+        # and the two rates, so the heart's own count is shown but not editable.
+        if cardiac and lung:
+            if self.own_cardiac_frames is None:
+                self.own_cardiac_frames = self.cardiac_frames.value
+            beats = max(1, round(self.cardiac_rate.value / self.cycles.value))
+            self.cardiac_frames.value = max(
+                self.cardiac_frames.minimum,
+                min(self.cardiac_frames.maximum, self.lung_frames.value // beats),
+            )
+            self.cardiac_widgets[0].enabled = False
+        elif self.own_cardiac_frames is not None:
+            self.cardiac_frames.value = self.own_cardiac_frames
+            self.own_cardiac_frames = None
+        simulation = self._simulation()
+        frames = self.lung_frames.value if lung else self.cardiac_frames.value
         self.helper.apply_button.toolTip = (
-            f"Segment, fit and predict {self.frames.value} "
-            f"{spec['stage']}s, write the outputs and load them as sequences"
+            "Enable cardiac and/or lung motion first"
+            if simulation is None else
+            f"Segment, fit and predict {frames} frames per cycle, "
+            "write the outputs and load them as sequences"
         )
         self._update_fps()
 
@@ -585,14 +793,35 @@ class MONAIPhysioRespiratorySimulationWidget(ScriptedLoadableModuleWidget):
         if volumes:
             self.volume.setCurrentNode(volumes[0])
 
-    def _fps(self) -> float:
-        return self.frames.value * self.cycles.value / 60.0
+    def _playback_rate(self) -> float:
+        """Cycles per minute of the sequence: the breath, unless only the heart moves."""
+        if self._simulation() == "cardiac":
+            return self.cardiac_rate.value
+        return self.cycles.value
 
-    def _update_fps(self, *args: Any) -> None:
-        self.fps_label.text = (
+    def _fps(self) -> float:
+        return self._frames() * self._playback_rate() / 60.0
+
+    def _update_fps(self) -> None:
+        simulation = self._simulation()
+        if simulation is None:
+            self.fps_label.text = ""
+            return
+        text = (
             f"{self._fps():.3g} frames per second "
-            f"({60.0 / self.cycles.value:.3g} s per cycle)"
+            f"({60.0 / self._playback_rate():.3g} s per cycle)"
         )
+        if simulation == "combined":
+            beats = max(1, round(self.cardiac_rate.value / self.cycles.value))
+            text += f", {beats} heartbeats per breath"
+        self.fps_label.text = text
+
+    def _frames(self) -> int:
+        """Frames of the sequence: over a breath, or over a heartbeat if only
+        the heart moves."""
+        if self.lung_enabled.checked:
+            return self.lung_frames.value
+        return self.cardiac_frames.value
 
     def _choose_output(self) -> None:
         path = qt.QFileDialog.getExistingDirectory(
@@ -613,11 +842,12 @@ class MONAIPhysioRespiratorySimulationWidget(ScriptedLoadableModuleWidget):
     def _save_settings(self) -> None:
         settings = qt.QSettings()
         for key, value in (
+            ("cardiacEnabled", self.cardiac_enabled.checked),
+            ("lungEnabled", self.lung_enabled.checked),
             ("usdEnabled", self.usd_enabled.checked),
             ("ctEnabled", self.ct_enabled.checked),
         ):
             settings.setValue(SETTINGS + key, "true" if value else "false")
-        settings.setValue(SETTINGS + "simulation", self._simulation())
         settings.setValue(SETTINGS + "heartSegmenter", self._heart_segmenter())
         settings.setValue(SETTINGS + "simplewareExecutable", self.simpleware_exe.text.strip())
         settings.setValue(SETTINGS + "usdColors", self._usd_color_mode())
@@ -625,11 +855,21 @@ class MONAIPhysioRespiratorySimulationWidget(ScriptedLoadableModuleWidget):
         settings.setValue(SETTINGS + "surfaceSubfolder", self.surface_folder.text.strip())
         settings.setValue(SETTINGS + "ctSubfolder", self.ct_folder.text.strip())
         settings.setValue(SETTINGS + "usdName", self.usd_name.text.strip())
-        settings.setValue(SETTINGS + "frames", str(self.frames.value))
         settings.setValue(
-            SETTINGS + SIMULATIONS[self._simulation()]["rate_setting"],
-            f"{self.cycles.value:g}",
+            SETTINGS + SIMULATIONS[self.lung_frames_key]["frames_setting"],
+            str(self.lung_frames.value),
         )
+        settings.setValue(
+            SETTINGS + SIMULATIONS["cardiac"]["frames_setting"],
+            str(
+                self.cardiac_frames.value if self.own_cardiac_frames is None
+                else self.own_cardiac_frames
+            ),
+        )
+        for organ, rate in (
+            ("respiratory", self.cycles), ("cardiac", self.cardiac_rate),
+        ):
+            settings.setValue(SETTINGS + ORGANS[organ]["rate_setting"], f"{rate.value:g}")
 
     def _usd_color_mode(self) -> str:
         return self.usd_colors.itemData(self.usd_colors.currentIndex) or "slicer"
@@ -639,7 +879,11 @@ class MONAIPhysioRespiratorySimulationWidget(ScriptedLoadableModuleWidget):
             return
         try:
             simulation = self._simulation()
+            if simulation is None:
+                raise ValueError("Enable cardiac motion, lung motion or both.")
             spec = SIMULATIONS[simulation]
+            organs = spec["organs"]
+            frames = self._frames()
             volume = self.volume.currentNode()
             if volume is None:
                 raise ValueError("Select a chest CT loaded in Slicer.")
@@ -648,11 +892,19 @@ class MONAIPhysioRespiratorySimulationWidget(ScriptedLoadableModuleWidget):
             heart_segmenter = self._heart_segmenter()
             simpleware_exe = self.simpleware_exe.text.strip()
             if (
-                simulation == "cardiac" and heart_segmenter == "simpleware"
+                "cardiac" in organs and heart_segmenter == "simpleware"
                 and simpleware_exe and not Path(simpleware_exe).is_file()
             ):
                 raise ValueError(
                     f"Simpleware Medical executable not found: {simpleware_exe}"
+                )
+            if simulation == "combined":
+                from MONAIPhysioLib.combined_simulation_worker import (
+                    heartbeats_per_cycle,
+                )
+
+                heartbeats_per_cycle(
+                    frames, self.cycles.value, self.cardiac_rate.value
                 )
             vtp_dir, ct_dir, usd_dir = self.logic.output_directories(
                 Path(self.output.text.strip()),
@@ -670,8 +922,10 @@ class MONAIPhysioRespiratorySimulationWidget(ScriptedLoadableModuleWidget):
             weights_dir = self.logic.weights_directory()
             if not self.logic.weights_present(weights_dir, simulation) and (
                 not slicer.util.confirmOkCancelDisplay(
-                    f"The pretrained {spec['network']} network is downloaded "
-                    f"once into {weights_dir}. Continue?",
+                    "The pretrained "
+                    + " and ".join(ORGANS[organ]["network"] for organ in organs)
+                    + f" network(s) are downloaded once into {weights_dir}. "
+                    "Continue?",
                     windowTitle="MONAI-Physio Simulation",
                 )
             ):
@@ -686,14 +940,16 @@ class MONAIPhysioRespiratorySimulationWidget(ScriptedLoadableModuleWidget):
             self.work = tempfile.TemporaryDirectory(prefix=f"slicer-{simulation}-")
             image = Path(self.work.name) / "ct.nrrd"
             self.logic.write_volume(volume, image)
-            self.color = self.logic.anatomy_color(simulation)
+            self.color = self.logic.anatomy_color(organs[0])
+            self.heart_color = self.logic.anatomy_color("cardiac")
             arguments = self.logic.worker_arguments(
                 image, name, weights_dir, vtp_dir,
                 ct_dir if self.ct_enabled.checked else None,
                 usd_dir if self.usd_enabled.checked else None,
                 self._usd_color_mode(), self.color,
-                self.frames.value, self.cycles.value, usd_name,
+                frames, self._playback_rate(), usd_name,
                 simulation, heart_segmenter, simpleware_exe or None,
+                self.heart_color, self.cardiac_rate.value,
             )
             self.vtp_dir = vtp_dir
             self.run_simulation = simulation
@@ -703,8 +959,12 @@ class MONAIPhysioRespiratorySimulationWidget(ScriptedLoadableModuleWidget):
             # The shape-model fit downloads registration weights into
             # ./network_weights; run in the cache so they land beside the
             # pretrained network instead of wherever Slicer was started.
+            license_number = self.license_number.text.strip()
             self.helper.start_worker(
-                python_slicer(), arguments, weights_dir.parent
+                python_slicer(), arguments, weights_dir.parent,
+                {LICENSE_ENVIRONMENT: license_number}
+                if heart_segmenter == "totalsegmentator-academic"
+                and "cardiac" in organs and license_number else None,
             )
         except Exception as exc:
             self._cleanup_work()
@@ -727,7 +987,7 @@ class MONAIPhysioRespiratorySimulationWidget(ScriptedLoadableModuleWidget):
                 if node is not None and slicer.mrmlScene.IsNodePresent(node):
                     slicer.mrmlScene.RemoveNode(node)
             self.created = self.logic.load_results(
-                result, self.color, self.run_simulation
+                result, self.color, self.run_simulation, self.heart_color
             )
             self.helper.log.appendPlainText(
                 f"Loaded {len(result['surfaces'])} surfaces"
@@ -744,15 +1004,16 @@ class MONAIPhysioRespiratorySimulationWidget(ScriptedLoadableModuleWidget):
         self._cleanup_work()
 
 
-class MONAIPhysioRespiratorySimulationTest(ScriptedLoadableModuleTest):
+class MONAIPhysioSimulationTest(ScriptedLoadableModuleTest):
     """Check the worker command line for each output combination."""
 
     def runTest(self) -> None:
         self.test_arguments()
         self.test_cardiac_arguments()
+        self.test_combined_arguments()
 
     def test_arguments(self) -> None:
-        logic = MONAIPhysioRespiratorySimulationLogic
+        logic = MONAIPhysioSimulationLogic
         minimal = logic.worker_arguments(
             Path("ct.nrrd"), "CT", Path("w"), Path("vtp")
         )
@@ -783,7 +1044,7 @@ class MONAIPhysioRespiratorySimulationTest(ScriptedLoadableModuleTest):
         self.assertEqual(full[full.index("--usd-colors") + 1], "anatomy")
 
     def test_cardiac_arguments(self) -> None:
-        logic = MONAIPhysioRespiratorySimulationLogic
+        logic = MONAIPhysioSimulationLogic
         self.assertEqual(
             logic.usd_file_name("", "Chest_CT", "heartbeat"), "Chest_CT_heartbeat.usd"
         )
@@ -804,3 +1065,31 @@ class MONAIPhysioRespiratorySimulationTest(ScriptedLoadableModuleTest):
         )
         self.assertEqual(nvsegment[nvsegment.index("--segmenter") + 1], "nvsegment")
         self.assertNotIn("--simpleware-exe", nvsegment)
+        totalsegmentator = logic.worker_arguments(
+            Path("ct.nrrd"), "CT", Path("w"), Path("vtp"),
+            simulation="cardiac", heart_segmenter="totalsegmentator-academic",
+        )
+        self.assertEqual(
+            totalsegmentator[totalsegmentator.index("--segmenter") + 1],
+            "totalsegmentator-academic",
+        )
+
+    def test_combined_arguments(self) -> None:
+        logic = MONAIPhysioSimulationLogic
+        combined = logic.worker_arguments(
+            Path("ct.nrrd"), "CT", Path("w"), Path("vtp"), Path("ct"), Path("usd"),
+            "slicer", LUNG_COLOR, 40, 12.0, None, "combined", "nvsegment", None,
+            HEART_COLOR, 60.0,
+        )
+        self.assertEqual(Path(combined[1]).name, "combined_simulation_worker.py")
+        self.assertTrue(Path(combined[1]).is_file())
+        self.assertEqual(combined[combined.index("--cycles-per-minute") + 1], "12")
+        self.assertEqual(
+            combined[combined.index("--cardiac-cycles-per-minute") + 1], "60"
+        )
+        self.assertEqual(combined[combined.index("--segmenter") + 1], "nvsegment")
+        self.assertIn("--slicer-heart-color", combined)
+        self.assertEqual(
+            logic.usd_file_name("", "Chest_CT", "simulation"),
+            "Chest_CT_simulation.usd",
+        )

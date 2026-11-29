@@ -73,7 +73,110 @@ class CardiacSimulationWorkerTests(unittest.TestCase):
                 worker.heart_segmenter("nvsegment", None, 40)
         with self.assertRaises(SystemExit), patch("sys.stderr"):
             worker.main(["--image", "ct.nrrd", "--weights-dir", "w", "--vtp-dir", "v",
-                         "--segmenter", "totalsegmentator"])
+                         "--segmenter", "unknown"])
+
+    def test_totalsegmentator_segmenters_need_a_gpu_and_pass_through(self) -> None:
+        import torch
+
+        for segmenter in worker.TOTALSEGMENTATOR_SEGMENTERS:
+            with patch.object(torch.cuda, "is_available", return_value=False):
+                with self.assertRaisesRegex(RuntimeError, "TotalSegmentator needs a CUDA"):
+                    worker.heart_segmenter(segmenter, None, 40)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            worker, "run"
+        ) as run, patch.object(
+            worker, "gpu_status", return_value="cuda test GPU"
+        ) as gpu, patch.object(worker, "fit_in_child_process"):
+            worker.main([
+                "--image", "ct.nrrd", "--weights-dir", tmp, "--vtp-dir", tmp,
+                "--segmenter", "totalsegmentator-academic",
+            ])
+        # PyTorch runs this segmenter, so the GPU is probed.
+        gpu.assert_called_once()
+        self.assertEqual(run.call_args[0][11], "totalsegmentator-academic")
+
+    def test_academic_segmenter_fails_without_a_license(self) -> None:
+        import torch
+
+        from monai_physio import SegmentChestTotalSegmentator
+
+        with patch.object(torch.cuda, "is_available", return_value=True), patch.object(
+            SegmentChestTotalSegmentator, "_academic_license_is_valid",
+            return_value=False,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "academic license"):
+                worker.heart_segmenter("totalsegmentator-academic", None, 40)
+            # The open model needs none.
+            segmenter = worker.heart_segmenter("totalsegmentator", None, 40)
+        self.assertFalse(segmenter.has_academic_license)
+        with patch.object(torch.cuda, "is_available", return_value=True), patch.object(
+            SegmentChestTotalSegmentator, "_academic_license_is_valid",
+            return_value=True,
+        ):
+            segmenter = worker.heart_segmenter("totalsegmentator-academic", None, 40)
+        self.assertTrue(segmenter.has_academic_license)
+
+    def test_entered_license_is_passed_to_totalsegmentator(self) -> None:
+        import os
+
+        import torch
+        from totalsegmentator import python_api
+
+        from monai_physio import SegmentChestTotalSegmentator
+
+        calls: list[dict] = []
+        original = python_api.totalsegmentator
+        python_api.totalsegmentator = lambda *a, **k: calls.append(k)
+        try:
+            with patch.object(torch.cuda, "is_available", return_value=True), patch.object(
+                SegmentChestTotalSegmentator, "_academic_license_is_valid",
+                return_value=False,
+            ), patch.dict(os.environ, {worker.LICENSE_ENVIRONMENT: " aca_TEST123 "}):
+                segmenter = worker.heart_segmenter("totalsegmentator-academic", None, 40)
+                # Without the field the missing license still stops the run.
+                with patch.dict(os.environ, {worker.LICENSE_ENVIRONMENT: ""}):
+                    with self.assertRaisesRegex(RuntimeError, "academic license"):
+                        worker.heart_segmenter("totalsegmentator-academic", None, 40)
+            self.assertTrue(segmenter.has_academic_license)
+            python_api.totalsegmentator(task="total")
+            self.assertEqual(calls[-1]["license_number"], "aca_TEST123")
+            self.assertEqual(calls[-1]["task"], "total")
+        finally:
+            python_api.totalsegmentator = original
+
+    def test_totalsegmentator_heart_labels_map_to_simpleware_ids(self) -> None:
+        import itk
+        import numpy as np
+
+        from monai_physio import SegmentChestTotalSegmentator
+
+        # Every TotalSegmentator heart label is mapped but the pulmonary artery,
+        # which has no Simpleware heart id, and nothing else is.
+        heart = SegmentChestTotalSegmentator(log_level=40).taxonomy.labels_in_group(
+            "heart"
+        )
+        self.assertEqual(
+            set(worker.TOTALSEGMENTATOR_TO_SIMPLEWARE),
+            set(heart) - {146},
+        )
+        self.assertEqual(
+            worker.SIMPLEWARE_ID_MAPS["totalsegmentator"],
+            worker.SIMPLEWARE_ID_MAPS["totalsegmentator-academic"],
+        )
+        source = np.zeros((3, 3, 3), np.uint8)
+        source[0, 0, 0] = 142  # highres_ventricle_left -> 1
+        source[1, 1, 1] = 140  # highres_myocardium -> 5
+        source[2, 2, 2] = 51   # heart -> 6
+        source[0, 2, 2] = 146  # highres_pulmonary_artery: no heart id
+        source[2, 0, 0] = 52   # aorta: not heart
+        remapped = worker.remap_heart_labels(
+            itk.image_from_array(source), worker.TOTALSEGMENTATOR_TO_SIMPLEWARE
+        )
+        out = itk.array_from_image(remapped)
+        self.assertEqual(
+            (out[0, 0, 0], out[1, 1, 1], out[2, 2, 2], out[0, 2, 2], out[2, 0, 0]),
+            (1, 5, 6, 0, 0),
+        )
 
     def test_nvsegment_heart_labels_map_to_simpleware_ids(self) -> None:
         import itk

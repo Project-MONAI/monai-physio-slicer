@@ -16,6 +16,38 @@ spec.loader.exec_module(worker)
 
 
 class RespiratorySimulationWorkerTests(unittest.TestCase):
+    def test_progress_range_maps_a_child_onto_its_share_of_the_bar(self) -> None:
+        import contextlib
+        import io
+
+        def reported() -> str:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                worker.progress(60, "Shape model fitted")
+            return out.getvalue().strip()
+
+        self.assertEqual(reported(), "PROGRESS 60 Shape model fitted")
+        try:
+            worker.set_progress_range(30.0, 80.0)
+            self.assertEqual(reported(), "PROGRESS 60 Shape model fitted")
+            worker.set_progress_range(0.0, 50.0)
+            self.assertEqual(reported(), "PROGRESS 30 Shape model fitted")
+        finally:
+            worker.set_progress_range(0.0, 100.0)
+
+    def test_progress_range_option_is_applied(self) -> None:
+        with patch.object(worker, "run"), patch.object(
+            worker, "gpu_status", return_value="cuda test GPU"
+        ), patch.object(worker, "exit_with_parent"):
+            try:
+                worker.main([
+                    "--image", "ct.nrrd", "--weights-dir", "w", "--vtp-dir", "v",
+                    "--phase", "fit", "--progress-range", "30", "80",
+                ])
+                self.assertEqual(worker._progress_range, (30.0, 80.0))
+            finally:
+                worker.set_progress_range(0.0, 100.0)
+
     def test_ten_stages(self) -> None:
         self.assertEqual(len(worker.STAGES), 10)
         self.assertEqual(worker.STAGES[0], 0.0)
