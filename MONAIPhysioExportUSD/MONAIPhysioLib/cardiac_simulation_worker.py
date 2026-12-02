@@ -12,7 +12,7 @@ as the respiratory worker. Run with PythonSlicer::
 
     python cardiac_simulation_worker.py --image CT.nrrd --name NAME
         --weights-dir DIR --vtp-dir DIR [--ct-dir DIR]
-        [--segmenter simpleware|nvsegment|totalsegmentator|totalsegmentator-academic]
+        [--segmenter totalsegmentator-academic|simpleware|nvsegment]
         [--simpleware-exe PATH]
         [--usd-dir DIR [--usd-colors slicer|anatomy] [--slicer-color R G B]]
 
@@ -20,12 +20,13 @@ The heart shape model and network were built from labelmaps made by the
 ASCardio module of Synopsys Simpleware Medical, so ``simpleware`` (needs a
 Simpleware Medical installation) gives the geometry the network was trained
 on. The others need a CUDA GPU and map their heart labels onto the Simpleware
-ids, which only approximates ASCardio: ``nvsegment`` uses NV-Segment-CTMR, whose
-heart can be one oversized region on non-contrast CTs; ``totalsegmentator`` uses
-TotalSegmentator's open ``total`` task, which labels the heart as one structure
-without chambers; ``totalsegmentator-academic`` adds TotalSegmentator's
-``heartchambers_highres`` task (myocardium and the four chambers), which needs
-a TotalSegmentator academic license (non-commercial use).
+ids, which only approximates ASCardio. ``totalsegmentator-academic`` (the
+default) adds TotalSegmentator's ``heartchambers_highres`` task (myocardium and
+the four chambers) to its ``total`` task; it needs a TotalSegmentator academic
+license (non-commercial use), from the MONAI_PHYSIO_TOTALSEGMENTATOR_LICENSE
+environment variable or TotalSegmentator's configuration, and stops without
+one. ``nvsegment`` uses NV-Segment-CTMR, whose heart can be one oversized region
+on non-contrast CTs.
 """
 
 from __future__ import annotations
@@ -59,10 +60,10 @@ from respiratory_simulation_worker import (  # noqa: E402
 
 DEFAULT_FRAMES = 10
 DEFAULT_CYCLES_PER_MINUTE = 60.0
-SEGMENTERS = ("simpleware", "nvsegment", "totalsegmentator", "totalsegmentator-academic")
-TOTALSEGMENTATOR_SEGMENTERS = ("totalsegmentator", "totalsegmentator-academic")
+SEGMENTERS = ("totalsegmentator-academic", "simpleware", "nvsegment")
+DEFAULT_SEGMENTER = SEGMENTERS[0]
 # Segmenters that run PyTorch on the GPU.
-GPU_SEGMENTERS = ("nvsegment", *TOTALSEGMENTATOR_SEGMENTERS)
+GPU_SEGMENTERS = ("totalsegmentator-academic", "nvsegment")
 USD_COLORS = ("slicer", "anatomy")
 # Slicer's GenericAnatomyColors heart color, used when none is given.
 SLICER_HEART_COLOR = (206 / 255, 110 / 255, 84 / 255)
@@ -123,7 +124,6 @@ TOTALSEGMENTATOR_TO_SIMPLEWARE = {
 # Label mapping of each segmenter that does not produce Simpleware ids itself.
 SIMPLEWARE_ID_MAPS = {
     "nvsegment": NVSEGMENT_TO_SIMPLEWARE,
-    "totalsegmentator": TOTALSEGMENTATOR_TO_SIMPLEWARE,
     "totalsegmentator-academic": TOTALSEGMENTATOR_TO_SIMPLEWARE,
 }
 
@@ -140,11 +140,6 @@ def remap_heart_labels(labelmap: Any, id_map: dict[int, int]) -> Any:
     result = itk.image_from_array(heart)
     result.CopyInformation(labelmap)
     return result
-
-
-def remap_nvsegment_heart(labelmap: Any) -> Any:
-    """NV-Segment-CTMR labelmap -> Simpleware-id heart labelmap (others 0)."""
-    return remap_heart_labels(labelmap, NVSEGMENT_TO_SIMPLEWARE)
 
 
 LICENSE_ENVIRONMENT = "MONAI_PHYSIO_TOTALSEGMENTATOR_LICENSE"
@@ -177,43 +172,34 @@ def heart_segmenter(name: str, simpleware_exe: Optional[str], log_level: int) ->
             f"{label} needs a CUDA GPU that the installed PyTorch "
             "supports. Pick a PyTorch build for this GPU in the setup menu."
         )
-    if name in TOTALSEGMENTATOR_SEGMENTERS:
+    if name == "totalsegmentator-academic":
         from monai_physio import SegmentChestTotalSegmentator
 
         segmenter = SegmentChestTotalSegmentator(log_level=log_level)
-        if name == "totalsegmentator-academic":
-            # An entered number goes to TotalSegmentator's licensed tasks,
-            # which check it themselves and stop if it is not a valid academic
-            # license; TotalSegmentator then stores it in its configuration.
-            # It is kept out of the log and command lines. Without one,
-            # MONAI-Physio checks for an installed license and would otherwise
-            # fall back to the heart as one structure; a run that asked for
-            # the chambers must not.
-            segmenter.set_has_academic_license(
-                True, license_number=os.environ.get(LICENSE_ENVIRONMENT)
+        # An entered number goes to TotalSegmentator's licensed tasks, which
+        # check it themselves and stop if it is not a valid academic license;
+        # TotalSegmentator then stores it in its configuration. It is kept out
+        # of the log and command lines. Without one, MONAI-Physio checks for an
+        # installed license and would otherwise fall back to the heart as one
+        # structure; a run that asked for the chambers must not.
+        segmenter.set_has_academic_license(
+            True, license_number=os.environ.get(LICENSE_ENVIRONMENT)
+        )
+        if not segmenter.has_academic_license:
+            raise RuntimeError(
+                "TotalSegmentator's heartchambers_highres model needs an "
+                "academic license (free, non-commercial). Request one at "
+                "https://backend.totalsegmentator.com/license-academic/ and "
+                "enter it in the module's license field, or install it with "
+                "'totalseg_set_license -l <key>' in Slicer's Python, or choose "
+                "another heart segmenter."
             )
-            if not segmenter.has_academic_license:
-                raise RuntimeError(
-                    "TotalSegmentator's heartchambers_highres model needs an "
-                    "academic license (free, non-commercial). Request one at "
-                    "https://backend.totalsegmentator.com/license-academic/ and "
-                    "enter it in the module's license field, or install it "
-                    "with 'totalseg_set_license -l <key>' in Slicer's Python, "
-                    "or choose TotalSegmentator without a license."
-                )
-            print(
-                "Segmenting the heart with TotalSegmentator and its academic "
-                "heartchambers_highres model. The heart model was built from "
-                "Simpleware ASCardio segmentations, so the fit is approximate.",
-                flush=True,
-            )
-        else:
-            print(
-                "Segmenting the heart with TotalSegmentator. It labels the "
-                "heart as one structure without chambers, so the fit is "
-                "approximate.",
-                flush=True,
-            )
+        print(
+            "Segmenting the heart with TotalSegmentator and its academic "
+            "heartchambers_highres model. The heart model was built from "
+            "Simpleware ASCardio segmentations, so the fit is approximate.",
+            flush=True,
+        )
         return segmenter
     from monai_physio import SegmentNVSegmentCTMRI
 
@@ -237,7 +223,7 @@ def run(
     frames: int = DEFAULT_FRAMES,
     cycles_per_minute: float = DEFAULT_CYCLES_PER_MINUTE,
     usd_name: Optional[str] = None,
-    segmenter_name: str = "simpleware",
+    segmenter_name: str = DEFAULT_SEGMENTER,
     simpleware_exe: Optional[str] = None,
     phase: str = "all",
 ) -> dict[str, Any]:
@@ -465,7 +451,7 @@ def main(argv: Optional[list[str]] = None) -> None:
     parser.add_argument("--cycles-per-minute", type=float,
                         default=DEFAULT_CYCLES_PER_MINUTE,
                         help="heart rate, sets the playback frames per second")
-    parser.add_argument("--segmenter", choices=SEGMENTERS, default="simpleware")
+    parser.add_argument("--segmenter", choices=SEGMENTERS, default=DEFAULT_SEGMENTER)
     parser.add_argument("--simpleware-exe",
                         help="path to ConsoleSimplewareMedical.exe")
     parser.add_argument(
@@ -513,19 +499,6 @@ def main(argv: Optional[list[str]] = None) -> None:
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except SystemExit:
-        raise
-    except BaseException:
-        import traceback
+    from worker_main import run_worker
 
-        traceback.print_exc()
-        sys.stdout.flush()
-        sys.stderr.flush()
-        os._exit(1)
-    # Skip interpreter teardown, where background threads from heavy
-    # dependencies can keep the process (and the Slicer GUI) waiting.
-    sys.stdout.flush()
-    sys.stderr.flush()
-    os._exit(0)
+    run_worker(main)

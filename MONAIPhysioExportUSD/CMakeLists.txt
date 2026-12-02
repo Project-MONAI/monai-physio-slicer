@@ -12,6 +12,7 @@ set(MODULE_PYTHON_SCRIPTS
   MONAIPhysioLib/cardiac_simulation_worker.py
   MONAIPhysioLib/combined_simulation_worker.py
   MONAIPhysioLib/runtime.py
+  MONAIPhysioLib/worker_main.py
   )
 
 set(MODULE_PYTHON_RESOURCES

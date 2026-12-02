@@ -8,11 +8,13 @@ are mocked. USD tests require the full MONAI-Physio environment.
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import sys
 import tempfile
 import types
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
@@ -332,11 +334,38 @@ class UsdRoundTripTests(unittest.TestCase):
 
     def test_open_surface_has_no_volume(self) -> None:
         self.capture()  # the fixture's single quad encloses nothing
-        with self.assertRaisesRegex(ValueError, "no voxel"):
+        output = io.StringIO()
+        with redirect_stdout(output), self.assertRaisesRegex(
+            ValueError, "No model could be meshed"
+        ):
             worker.export_snapshots(
                 [self.path / "snapshot.json"], self.path / "open.usdc",
                 mesh_type="hexahedra", resolution=2.0,
             )
+        self.assertIn("holds no 2 mm voxel", output.getvalue())
+        self.assertFalse((self.path / "open.usdc").exists())
+
+    def test_unmeshable_model_is_skipped(self) -> None:
+        from pxr import Usd, UsdGeom
+
+        self.capture()  # the open quad
+        quad = self.path / "quad"
+        quad.mkdir()
+        for name in ("snapshot.json", "model.vtp"):
+            (self.path / name).replace(quad / name)
+        self.capture_cube()
+        output = io.StringIO()
+        with redirect_stdout(output):
+            usd = worker.export_snapshots(
+                [quad / "snapshot.json", self.path / "snapshot.json"],
+                self.path / "skip.usdc", mesh_type="hexahedra", resolution=2.0,
+            )
+        self.assertIn("Skipped 'Left ventricle / test': holds no", output.getvalue())
+        self.assertIn("Skipped 1 of 2 models", output.getvalue())
+        stage = Usd.Stage.Open(str(usd))
+        meshes = [p for p in stage.Traverse() if p.IsA(UsdGeom.PointBased)]
+        self.assertEqual(len(meshes), 1)  # the cube's hexahedra only
+        self.assertEqual(len(UsdGeom.Mesh(meshes[0]).GetPointsAttr().Get()), 6**3)
 
 
 @unittest.skipUnless(importlib.util.find_spec("numpy"), "Requires NumPy")

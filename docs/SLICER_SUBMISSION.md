@@ -53,9 +53,10 @@ many repositories: every MONAI-Physio repository there starts with
 
 ## Versions and releases
 
-Versions follow MONAI-Physio's calendar versions: release `2026.11.1` is the
-first that requires MONAI-Physio 2026.11.1 (`MINIMUM_MONAI_PHYSIO` in
-[runtime.py](../MONAIPhysioExportUSD/MONAIPhysioLib/runtime.py)). Slicer does
+Versions follow MONAI-Physio's calendar versions: release `2026.11.3`
+requires exactly MONAI-Physio 2026.11.3 (`MONAI_PHYSIO_VERSION` in
+[runtime.py](../MONAIPhysioExportUSD/MONAIPhysioLib/runtime.py) and
+`Resources/requirements.txt`). Slicer does
 not use a version number for extensions; each package is named after the
 commit it was built from.
 
@@ -63,7 +64,7 @@ To make a release:
 
 1. In the fork, create the branch `release_<version>` (for example
    `release_2026.11.1`) and commit the changes, including the
-   minimum MONAI-Physio version and [VALIDATION.md](VALIDATION.md).
+   MONAI-Physio version and [VALIDATION.md](VALIDATION.md).
 2. Run the validation below on every Slicer release the catalog lists.
 3. Push the branch to `aylward/monai-physio-slicer` and open a pull request to
    `Project-MONAI/monai-physio-slicer` `main`.
@@ -120,7 +121,7 @@ modules download only after the user asks:
 | First respiratory or combined simulation, after a confirmation | Pretrained lung-motion and registration networks (about 0.5 GB) into `~/.monai_physio/network_weights` | MONAI-Physio's download locations |
 | First respiratory or combined simulation | NV-Segment-CTMR weights (about 870 MB) into the Hugging Face cache | Hugging Face |
 | First cardiac or combined simulation, after a confirmation | Pretrained Duke heart-motion network and heart shape model into `~/.monai_physio/network_weights` | MONAI-Physio's GitHub release |
-| First simulation with a TotalSegmentator heart segmenter | TotalSegmentator's models into `~/.totalsegmentator`; `heartchambers_highres` only with the user's own TotalSegmentator academic license | TotalSegmentator's download locations |
+| First cardiac or combined simulation with the TotalSegmentator heart segmenter (the default), after a confirmation | TotalSegmentator's models (about 2 GB) into `~/.totalsegmentator`, including `heartchambers_highres` with the user's own TotalSegmentator academic license | TotalSegmentator's download locations |
 | **Download sample models** / **Download sample** | Sample scene (80 MB) / chest CT (89 MB) | this repository's `Data` release |
 
 Setup downloads several GB, and the first run of each simulation also

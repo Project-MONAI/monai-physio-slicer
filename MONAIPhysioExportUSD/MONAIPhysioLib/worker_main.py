@@ -1,0 +1,60 @@
+"""Entry point shared by the worker scripts that the modules run in PythonSlicer."""
+
+from __future__ import annotations
+
+import atexit
+import gc
+import os
+import sys
+import traceback
+from collections.abc import Callable
+
+
+def stop_joblib_workers() -> None:
+    """Stop joblib's worker processes, as normal interpreter exit would.
+
+    TotalSegmentator resamples with joblib's process pool, whose idle workers
+    would otherwise outlive this process for up to 5 minutes, keeping its
+    output open.
+    """
+    reusable = sys.modules.get("joblib.externals.loky.reusable_executor")
+    # loky keeps its one reusable executor in this module global.
+    executor = getattr(reusable, "_executor", None)
+    if executor is None:
+        return
+    terminate = getattr(executor, "terminate", None)
+    if terminate is not None:  # joblib's executor, which also removes its folders
+        terminate()
+    else:
+        executor.shutdown(wait=True)
+
+
+def run_worker(main: Callable[[], None]) -> None:
+    """Run main, print any error, and exit without interpreter teardown.
+
+    Joining threads and tearing down modules are skipped because background
+    threads from heavy dependencies can keep the process (and the Slicer GUI)
+    waiting. The rest of a normal exit still happens: joblib's workers are
+    stopped and the atexit hooks run (joblib removes its temporary folders
+    there; without them its resource tracker warns about leaked folders).
+    The error and the frames it references are released and garbage is
+    collected, so their VTK objects are deleted: Slicer's VTK reports objects
+    still alive at exit in a "vtkDebugLeaks has detected LEAKS!" dialog.
+    """
+    code = 0
+    try:
+        main()
+    except SystemExit as error:  # argparse usage errors and --help
+        code = error.code if isinstance(error.code, int) else int(bool(error.code))
+    except BaseException:  # noqa: BLE001 - every failure is reported, then exit 1
+        traceback.print_exc()
+        code = 1
+    try:
+        stop_joblib_workers()
+    except Exception:  # noqa: BLE001 - cleanup must not change the exit status
+        traceback.print_exc()
+    atexit._run_exitfuncs()  # prints, rather than raises, a hook's error
+    gc.collect()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)

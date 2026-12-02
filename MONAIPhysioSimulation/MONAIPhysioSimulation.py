@@ -5,6 +5,7 @@ motion, or both together from one CT."""
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 import tempfile
@@ -54,7 +55,7 @@ def register_sample_data() -> None:
     )
 
 
-SETTINGS = "MONAIPhysio/simulation/"
+SETTINGS = "MONAIPhysio/Simulation/"
 # Environment variable the cardiac worker reads the TotalSegmentator license from
 # (cardiac_simulation_worker.LICENSE_ENVIRONMENT; the worker imports torch, so
 # it is not imported here).
@@ -126,15 +127,50 @@ SIMULATIONS: dict[str, dict[str, Any]] = {
         "max_frames": 200,
     },
 }
+# The first is the default.
 HEART_SEGMENTERS = (
-    ("simpleware", "Simpleware Medical ASCardio (trained on)"),
-    ("nvsegment", "NV-Segment-CTMR (approximate)"),
-    ("totalsegmentator", "TotalSegmentator (approximate, no chambers)"),
     (
         "totalsegmentator-academic",
         "TotalSegmentator heartchambers_highres (academic license)",
     ),
+    ("simpleware", "Simpleware Medical ASCardio (trained on)"),
+    ("nvsegment", "NV-Segment-CTMR (approximate)"),
 )
+DEFAULT_HEART_SEGMENTER = HEART_SEGMENTERS[0][0]
+# TotalSegmentator's heartchambers_highres model, as its downloader names it.
+TOTALSEGMENTATOR_HEART_MODEL = "Dataset301_heart_highres"
+
+
+def totalsegmentator_home() -> Path:
+    """TotalSegmentator's folder, as totalsegmentator.config.get_totalseg_dir
+    finds it (not imported here: it imports torch)."""
+    home = os.environ.get("TOTALSEG_HOME_DIR")
+    return Path(home) if home else Path.home() / ".totalsegmentator"
+
+
+def totalsegmentator_license_set() -> bool:
+    """Whether a TotalSegmentator license is already set: in the environment
+    variable the cardiac worker reads, or in TotalSegmentator's configuration,
+    where 'totalseg_set_license' and earlier licensed runs store it. Its
+    validity is checked by TotalSegmentator when the worker runs."""
+    if os.environ.get(LICENSE_ENVIRONMENT, "").strip():
+        return True
+    try:
+        config = json.loads(
+            (totalsegmentator_home() / "config.json").read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return False
+    return isinstance(config, dict) and bool(
+        str(config.get("license_number") or "").strip()
+    )
+
+
+def totalsegmentator_heart_model_present() -> bool:
+    """Whether TotalSegmentator has downloaded its heartchambers_highres model."""
+    weights = os.environ.get("TOTALSEG_WEIGHTS_PATH")
+    folder = Path(weights) if weights else totalsegmentator_home() / "nnunet/results"
+    return folder.is_dir() and any(folder.glob(f"{TOTALSEGMENTATOR_HEART_MODEL}*"))
 
 
 class MONAIPhysioSimulation(ScriptedLoadableModule):
@@ -158,11 +194,10 @@ class MONAIPhysioSimulation(ScriptedLoadableModule):
             "checkboxes. Respiratory: segments the lung lobes with "
             "NV-Segment-CTMR (needs a CUDA GPU), fits a lung shape model and "
             "predicts a breathing cycle with a pretrained network. Cardiac: "
-            "segments the heart with Simpleware Medical ASCardio (a separate "
-            "commercial install, the segmenter the heart model was built from), "
-            "TotalSegmentator (free, labels the heart without chambers) or "
-            "TotalSegmentator's heartchambers_highres model (needs a "
-            "TotalSegmentator academic license), or, approximately, with "
+            "segments the heart with TotalSegmentator's heartchambers_highres "
+            "model (the default; needs a free TotalSegmentator academic "
+            "license), Simpleware Medical ASCardio (a separate commercial "
+            "install, the segmenter the heart model was built from) or "
             "NV-Segment-CTMR; fits the Duke heart shape model and predicts a "
             "heartbeat with a pretrained network. Respiratory and cardiac: "
             "does both and composes the two motions in one animation, with the "
@@ -182,7 +217,8 @@ class MONAIPhysioSimulation(ScriptedLoadableModule):
             "downloads its pretrained networks (into "
             "~/.monai_physio/network_weights, after asking), NV-Segment-CTMR "
             "(about 870 MB, from Hugging Face) and the TotalSegmentator "
-            "models when they are used, so it is much slower than later runs. "
+            "models (into ~/.totalsegmentator, after asking) when they are "
+            "used, so it is much slower than later runs. "
             "'Download sample' fetches an 89 MB chest CT. Nothing else is "
             "downloaded or sent."
         )
@@ -252,7 +288,7 @@ class MONAIPhysioSimulationLogic(ScriptedLoadableModuleLogic):
         cycles_per_minute: float = 12.0,
         usd_name: Optional[str] = None,
         simulation: str = "respiratory",
-        heart_segmenter: str = "simpleware",
+        heart_segmenter: str = DEFAULT_HEART_SEGMENTER,
         simpleware_exe: Optional[str] = None,
         heart_color: tuple[float, float, float] = HEART_COLOR,
         cardiac_cycles_per_minute: float = 60.0,
@@ -512,21 +548,21 @@ class MONAIPhysioSimulationWidget(ScriptedLoadableModuleWidget):
         for key, label in HEART_SEGMENTERS:
             self.heart_segmenter.addItem(label, key)
         self.heart_segmenter.toolTip = (
-            "The heart shape model and network were built from Simpleware "
-            "Medical ASCardio segmentations, so Simpleware gives the geometry "
-            "they expect (needs a Simpleware Medical installation). The others "
-            "need a CUDA GPU and only approximate ASCardio's labels. "
-            "NV-Segment-CTMR is free for research use, but on non-contrast CTs "
-            "it can return the heart as one oversized region. TotalSegmentator "
-            "is free and labels the heart as one structure without chambers, so "
-            "the fitted heart includes their cavities. TotalSegmentator "
-            "heartchambers_highres separates the myocardium and the four "
-            "chambers; it needs a TotalSegmentator academic license (free, "
-            "non-commercial) installed with 'totalseg_set_license', and the run "
-            "stops if none is found."
+            "TotalSegmentator heartchambers_highres separates the myocardium "
+            "and the four chambers; it needs a CUDA GPU and a TotalSegmentator "
+            "academic license (free, non-commercial). The heart shape model and "
+            "network were built from Simpleware Medical ASCardio segmentations, "
+            "so Simpleware gives the geometry they expect (needs a Simpleware "
+            "Medical installation); the others only approximate ASCardio's "
+            "labels. NV-Segment-CTMR is free for research use and needs a CUDA "
+            "GPU, but on non-contrast CTs it can return the heart as one "
+            "oversized region."
         )
         self.heart_segmenter.currentIndex = max(
-            0, self.heart_segmenter.findData(self._setting("heartSegmenter", "simpleware"))
+            0,
+            self.heart_segmenter.findData(
+                self._setting("heartSegmenter", DEFAULT_HEART_SEGMENTER)
+            ),
         )
         self.cardiac_widgets.append(
             self._indented_row(form, "Heart segmenter", self.heart_segmenter)
@@ -554,15 +590,17 @@ class MONAIPhysioSimulationWidget(ScriptedLoadableModuleWidget):
         self.simpleware_label.indent = 40
         form.addRow(self.simpleware_label, self.simpleware_row)
         self.license_number = qt.QLineEdit()
-        self.license_number.placeholderText = "aca_XXXXXXXXXXXXXX (optional)"
         self.license_number.echoMode = qt.QLineEdit.Password
         self.license_number.toolTip = (
-            "Your TotalSegmentator academic license number. Optional: leave it "
-            "empty if one is already installed ('totalseg_set_license'). When "
-            "entered, it is passed to TotalSegmentator as license_number, which "
-            "also stores it in TotalSegmentator's configuration, so it is "
-            "needed only once. It is not saved by this module, shown in the log "
-            "or put on a command line."
+            "Your TotalSegmentator academic license number (request one at "
+            "https://backend.totalsegmentator.com/license-academic/). Required "
+            "unless one is already set: in TotalSegmentator's configuration "
+            "('totalseg_set_license' or an earlier run) or in the "
+            f"{LICENSE_ENVIRONMENT} environment variable. When entered, it is "
+            "passed to TotalSegmentator as license_number, which also stores it "
+            "in TotalSegmentator's configuration, so it is needed only once. "
+            "It is not saved by this module, shown in the log or put on a "
+            "command line."
         )
         self.license_label = qt.QLabel("TotalSegmentator license")
         self.license_label.indent = 40
@@ -621,7 +659,7 @@ class MONAIPhysioSimulationWidget(ScriptedLoadableModuleWidget):
         )
         form.addRow("VTK surface subfolder name", self.surface_folder)
         self.usd_enabled = qt.QCheckBox("Write an animated USD file")
-        self.usd_enabled.checked = self._setting("usdEnabled", "false") == "true"
+        self.usd_enabled.checked = self._setting("usdEnabled", "true") == "true"
         form.addRow(self.usd_enabled)
         self.usd_name = qt.QLineEdit()
         self.usd_name.text = self._setting("usdName", "")
@@ -697,7 +735,7 @@ class MONAIPhysioSimulationWidget(ScriptedLoadableModuleWidget):
     def _heart_segmenter(self) -> str:
         return (
             self.heart_segmenter.itemData(self.heart_segmenter.currentIndex)
-            or "simpleware"
+            or DEFAULT_HEART_SEGMENTER
         )
 
     def _rate_setting(self, organ: str) -> float:
@@ -749,21 +787,30 @@ class MONAIPhysioSimulationWidget(ScriptedLoadableModuleWidget):
             widget.visible = simpleware
         for widget in self.cardiac_widgets[-2:]:
             widget.visible = licensed
+        self.license_number.placeholderText = (
+            "A license is already set; enter one to replace it"
+            if totalsegmentator_license_set() else "aca_XXXXXXXXXXXXXX (required)"
+        )
         # With both organs the frames per heartbeat follow from the lung frames
         # and the two rates, so the heart's own count is shown but not editable.
         if cardiac and lung:
             if self.own_cardiac_frames is None:
                 self.own_cardiac_frames = self.cardiac_frames.value
-            beats = max(1, round(self.cardiac_rate.value / self.cycles.value))
+            self.cardiac_frames.setMaximum(SIMULATIONS["combined"]["max_frames"])
             self.cardiac_frames.value = max(
                 self.cardiac_frames.minimum,
-                min(self.cardiac_frames.maximum, self.lung_frames.value // beats),
+                self.lung_frames.value // self._beats_per_breath(),
             )
             self.cardiac_widgets[0].enabled = False
         elif self.own_cardiac_frames is not None:
             self.cardiac_frames.value = self.own_cardiac_frames
+            self.cardiac_frames.setMaximum(SIMULATIONS["cardiac"]["max_frames"])
             self.own_cardiac_frames = None
         simulation = self._simulation()
+        if simulation is not None:
+            self.usd_name.placeholderText = (
+                f"<CT name>_{SIMULATIONS[simulation]['usd_suffix']}.usd"
+            )
         frames = self.lung_frames.value if lung else self.cardiac_frames.value
         self.helper.apply_button.toolTip = (
             "Enable cardiac and/or lung motion first"
@@ -812,9 +859,14 @@ class MONAIPhysioSimulationWidget(ScriptedLoadableModuleWidget):
             f"({60.0 / self._playback_rate():.3g} s per cycle)"
         )
         if simulation == "combined":
-            beats = max(1, round(self.cardiac_rate.value / self.cycles.value))
-            text += f", {beats} heartbeats per breath"
+            text += f", {self._beats_per_breath()} heartbeats per breath"
         self.fps_label.text = text
+
+    def _beats_per_breath(self) -> int:
+        """Whole heartbeats in one breath, as the combined worker's
+        heartbeats_per_cycle rounds them (that worker imports torch, so it is
+        not imported here; it also checks the frame count)."""
+        return max(1, round(self.cardiac_rate.value / self.cycles.value))
 
     def _frames(self) -> int:
         """Frames of the sequence: over a breath, or over a heartbeat if only
@@ -898,13 +950,18 @@ class MONAIPhysioSimulationWidget(ScriptedLoadableModuleWidget):
                 raise ValueError(
                     f"Simpleware Medical executable not found: {simpleware_exe}"
                 )
-            if simulation == "combined":
-                from MONAIPhysioLib.combined_simulation_worker import (
-                    heartbeats_per_cycle,
-                )
-
-                heartbeats_per_cycle(
-                    frames, self.cycles.value, self.cardiac_rate.value
+            license_number = self.license_number.text.strip()
+            totalsegmentator = (
+                "cardiac" in organs and heart_segmenter == "totalsegmentator-academic"
+            )
+            if totalsegmentator and not (license_number or totalsegmentator_license_set()):
+                raise ValueError(
+                    "TotalSegmentator's heartchambers_highres model needs an "
+                    "academic license (free, non-commercial), and none is set. "
+                    "Request one at "
+                    "https://backend.totalsegmentator.com/license-academic/ and "
+                    "enter it in the TotalSegmentator license field, or choose "
+                    "another heart segmenter."
                 )
             vtp_dir, ct_dir, usd_dir = self.logic.output_directories(
                 Path(self.output.text.strip()),
@@ -920,14 +977,23 @@ class MONAIPhysioSimulationWidget(ScriptedLoadableModuleWidget):
                 if self.usd_enabled.checked else None
             )
             weights_dir = self.logic.weights_directory()
-            if not self.logic.weights_present(weights_dir, simulation) and (
-                not slicer.util.confirmOkCancelDisplay(
+            downloads = []
+            if not self.logic.weights_present(weights_dir, simulation):
+                downloads.append(
                     "The pretrained "
                     + " and ".join(ORGANS[organ]["network"] for organ in organs)
-                    + f" network(s) are downloaded once into {weights_dir}. "
-                    "Continue?",
-                    windowTitle="MONAI-Physio Simulation",
+                    + f" network(s) are downloaded once into {weights_dir}."
                 )
+            if totalsegmentator and not totalsegmentator_heart_model_present():
+                downloads.append(
+                    "TotalSegmentator downloads the models it runs (total, "
+                    "lung_vessels, body, heartchambers_highres and "
+                    "tissue_4_types; about 2 GB) once into "
+                    f"{totalsegmentator_home()}."
+                )
+            if downloads and not slicer.util.confirmOkCancelDisplay(
+                " ".join(downloads) + " Continue?",
+                windowTitle="MONAI-Physio Simulation",
             ):
                 return
             self._save_settings()
@@ -959,12 +1025,10 @@ class MONAIPhysioSimulationWidget(ScriptedLoadableModuleWidget):
             # The shape-model fit downloads registration weights into
             # ./network_weights; run in the cache so they land beside the
             # pretrained network instead of wherever Slicer was started.
-            license_number = self.license_number.text.strip()
             self.helper.start_worker(
                 python_slicer(), arguments, weights_dir.parent,
                 {LICENSE_ENVIRONMENT: license_number}
-                if heart_segmenter == "totalsegmentator-academic"
-                and "cardiac" in organs and license_number else None,
+                if totalsegmentator and license_number else None,
             )
         except Exception as exc:
             self._cleanup_work()
@@ -989,8 +1053,9 @@ class MONAIPhysioSimulationWidget(ScriptedLoadableModuleWidget):
             self.created = self.logic.load_results(
                 result, self.color, self.run_simulation, self.heart_color
             )
+            surfaces = len(result["surfaces"]) + len(result.get("heart_surfaces") or [])
             self.helper.log.appendPlainText(
-                f"Loaded {len(result['surfaces'])} surfaces"
+                f"Loaded {surfaces} surfaces"
                 + (f" and {len(result['images'])} CT volumes" if result["images"] else "")
                 + " as sequences."
                 + (f" USD: {result['usd']}" if result.get("usd") else "")
@@ -1011,6 +1076,34 @@ class MONAIPhysioSimulationTest(ScriptedLoadableModuleTest):
         self.test_arguments()
         self.test_cardiac_arguments()
         self.test_combined_arguments()
+        self.test_totalsegmentator_license_and_models()
+
+    def test_totalsegmentator_license_and_models(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as home, patch.dict(
+            os.environ, {"TOTALSEG_HOME_DIR": home, LICENSE_ENVIRONMENT: ""}
+        ):
+            os.environ.pop("TOTALSEG_WEIGHTS_PATH", None)
+            config = Path(home) / "config.json"
+            self.assertFalse(totalsegmentator_license_set())
+            config.write_text(json.dumps({"license_number": ""}), encoding="utf-8")
+            self.assertFalse(totalsegmentator_license_set())
+            config.write_text("not json", encoding="utf-8")
+            self.assertFalse(totalsegmentator_license_set())
+            config.write_text(
+                json.dumps({"license_number": "aca_TEST"}), encoding="utf-8"
+            )
+            self.assertTrue(totalsegmentator_license_set())
+            config.unlink()
+            os.environ[LICENSE_ENVIRONMENT] = "aca_TEST"
+            self.assertTrue(totalsegmentator_license_set())
+            self.assertFalse(totalsegmentator_heart_model_present())
+            model = Path(home) / "nnunet/results" / (
+                f"{TOTALSEGMENTATOR_HEART_MODEL}_1559subj"
+            )
+            model.mkdir(parents=True)
+            self.assertTrue(totalsegmentator_heart_model_present())
 
     def test_arguments(self) -> None:
         logic = MONAIPhysioSimulationLogic
@@ -1048,9 +1141,16 @@ class MONAIPhysioSimulationTest(ScriptedLoadableModuleTest):
         self.assertEqual(
             logic.usd_file_name("", "Chest_CT", "heartbeat"), "Chest_CT_heartbeat.usd"
         )
+        default = logic.worker_arguments(
+            Path("ct.nrrd"), "CT", Path("w"), Path("vtp"), simulation="cardiac",
+        )
+        self.assertEqual(
+            default[default.index("--segmenter") + 1], "totalsegmentator-academic"
+        )
         simpleware = logic.worker_arguments(
             Path("ct.nrrd"), "CT", Path("w"), Path("vtp"),
-            simulation="cardiac", simpleware_exe="C:/sw/Console.exe",
+            simulation="cardiac", heart_segmenter="simpleware",
+            simpleware_exe="C:/sw/Console.exe",
         )
         self.assertTrue(Path(simpleware[1]).is_file())
         self.assertEqual(Path(simpleware[1]).name, "cardiac_simulation_worker.py")

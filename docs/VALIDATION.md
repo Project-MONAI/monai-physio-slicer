@@ -1,9 +1,11 @@
 # Validation status
 
 Release **2026.11.1**, validated on 2026-11-05. The cardiac and combined
-simulations, the TotalSegmentator heart segmenters, the module's rename from
-`MONAIPhysioRespiratorySimulation` to `MONAIPhysioSimulation` and the move to
-MONAI-Physio 2026.11.3 came after that validation: see
+simulations, the TotalSegmentator heart segmenter, the module's rename from
+`MONAIPhysioRespiratorySimulation` to `MONAIPhysioSimulation` (with new
+settings keys under `MONAIPhysio/Simulation/`, so earlier settings are not
+carried over), the animated USD being written by default, and the move to MONAI-Physio 2026.11.3 came after that
+validation: see
 [Not yet validated](#not-yet-validated).
 
 ## Environment
@@ -93,17 +95,17 @@ and does not install MONAI-Physio.
 ## Not yet validated
 
 - The cardiac and the combined respiratory and cardiac simulations, in Slicer
-  or elsewhere on real data, with any heart segmenter, and the
-  TotalSegmentator and TotalSegmentator `heartchambers_highres` (academic
-  license) heart segmenters. Checked so far outside Slicer: `python -m pytest
+  or elsewhere on real data, with any heart segmenter, including the default
+  TotalSegmentator `heartchambers_highres` (academic license) heart
+  segmenter. Checked so far outside Slicer: `python -m pytest
   tests`, which covers the workers' arguments, label mappings, the frame grid
   of the combined simulation, and the combined surfaces, CT and USD on a
   synthetic chest with constant displacement fields standing in for the
   pretrained networks. The module's widget was only exercised against stub Qt
   and Slicer modules. [`tools/slicer_validation.py`](../tools/slicer_validation.py)
   runs only the respiratory simulation.
-- Setup, export and the simulations with MONAI-Physio 2026.11.3, the
-  minimum version now, in Slicer. It fades motion outside each organ in
+- Setup, export and the simulations with MONAI-Physio 2026.11.3, the version
+  the modules now require exactly, in Slicer. It fades motion outside each organ in
   proportion to the organ's surface displacement instead of over a fixed
   distance, and no longer installs torch-scatter (setup installs it).
 - The memory, GPU memory, time and disk use of the combined simulation.
