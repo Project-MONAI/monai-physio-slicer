@@ -74,11 +74,11 @@ class CombinedSimulationWorkerTests(unittest.TestCase):
                     "--usd-colors", "anatomy", "--slicer-color", "0.1", "0.2", "0.3",
                     "--slicer-heart-color", "0.4", "0.5", "0.6", "--frames", "30",
                     "--cycles-per-minute", "15", "--cardiac-cycles-per-minute", "75",
-                    "--usd-name", "Both.usdc", "--segmenter", "totalsegmentator",
+                    "--usd-name", "Both.usdc", "--segmenter", "nvsegment",
                 ])
             self.assertFalse((vtp / "result.json").exists())
             fit.assert_called_once()
-            self.assertEqual(fit.call_args[0][0].segmenter, "totalsegmentator")
+            self.assertEqual(fit.call_args[0][0].segmenter, "nvsegment")
             run.assert_called_once_with(
                 Path("ct.nrrd"), "Chest", Path(tmp), vtp, Path("ct"), Path("usd"),
                 "anatomy", (0.1, 0.2, 0.3), (0.4, 0.5, 0.6), 30, 15.0, 75.0,

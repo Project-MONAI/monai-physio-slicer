@@ -27,19 +27,26 @@ class CardiacSimulationWorkerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             vtp = Path(tmp) / "vtp"
             with patch.object(worker, "run") as run, patch.object(
-                worker, "gpu_status"
-            ) as gpu, patch.object(worker, "fit_in_child_process") as fit:
+                worker, "gpu_status", return_value="cuda test GPU"
+            ), patch.object(worker, "fit_in_child_process") as fit:
                 worker.main([
                     "--image", "ct.nrrd", "--weights-dir", tmp, "--vtp-dir", str(vtp),
                 ])
-            # Simpleware runs outside PyTorch, so the GPU is not probed.
-            gpu.assert_not_called()
             run.assert_called_once_with(
                 Path("ct.nrrd"), "CT", Path(tmp), vtp, None, None, "slicer",
-                worker.SLICER_HEART_COLOR, 10, 60.0, None, "simpleware", None,
-                phase="predict",
+                worker.SLICER_HEART_COLOR, 10, 60.0, None,
+                "totalsegmentator-academic", None, phase="predict",
             )
             self.assertEqual(Path(fit.call_args[0][0]).name, "cardiac_simulation_worker.py")
+            with patch.object(worker, "run"), patch.object(
+                worker, "gpu_status"
+            ) as gpu, patch.object(worker, "fit_in_child_process"):
+                worker.main([
+                    "--image", "ct.nrrd", "--weights-dir", tmp, "--vtp-dir", str(vtp),
+                    "--segmenter", "simpleware",
+                ])
+            # Simpleware runs outside PyTorch, so the GPU is not probed.
+            gpu.assert_not_called()
 
     def test_all_options_and_stale_result_cleared(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -71,27 +78,26 @@ class CardiacSimulationWorkerTests(unittest.TestCase):
         with patch.object(torch.cuda, "is_available", return_value=False):
             with self.assertRaisesRegex(RuntimeError, "NV-Segment-CTMR needs a CUDA GPU"):
                 worker.heart_segmenter("nvsegment", None, 40)
-        with self.assertRaises(SystemExit), patch("sys.stderr"):
-            worker.main(["--image", "ct.nrrd", "--weights-dir", "w", "--vtp-dir", "v",
-                         "--segmenter", "unknown"])
+        # TotalSegmentator without the licensed chambers model is not offered.
+        for unknown in ("unknown", "totalsegmentator"):
+            with self.assertRaises(SystemExit), patch("sys.stderr"):
+                worker.main(["--image", "ct.nrrd", "--weights-dir", "w",
+                             "--vtp-dir", "v", "--segmenter", unknown])
 
-    def test_totalsegmentator_segmenters_need_a_gpu_and_pass_through(self) -> None:
+    def test_totalsegmentator_is_the_default_and_needs_a_gpu(self) -> None:
         import torch
 
-        for segmenter in worker.TOTALSEGMENTATOR_SEGMENTERS:
-            with patch.object(torch.cuda, "is_available", return_value=False):
-                with self.assertRaisesRegex(RuntimeError, "TotalSegmentator needs a CUDA"):
-                    worker.heart_segmenter(segmenter, None, 40)
+        with patch.object(
+            torch.cuda, "is_available", return_value=False
+        ), self.assertRaisesRegex(RuntimeError, "TotalSegmentator needs a CUDA"):
+            worker.heart_segmenter("totalsegmentator-academic", None, 40)
         with tempfile.TemporaryDirectory() as tmp, patch.object(
             worker, "run"
         ) as run, patch.object(
             worker, "gpu_status", return_value="cuda test GPU"
         ) as gpu, patch.object(worker, "fit_in_child_process"):
-            worker.main([
-                "--image", "ct.nrrd", "--weights-dir", tmp, "--vtp-dir", tmp,
-                "--segmenter", "totalsegmentator-academic",
-            ])
-        # PyTorch runs this segmenter, so the GPU is probed.
+            worker.main(["--image", "ct.nrrd", "--weights-dir", tmp, "--vtp-dir", tmp])
+        # PyTorch runs the default segmenter, so the GPU is probed.
         gpu.assert_called_once()
         self.assertEqual(run.call_args[0][11], "totalsegmentator-academic")
 
@@ -106,9 +112,6 @@ class CardiacSimulationWorkerTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(RuntimeError, "academic license"):
                 worker.heart_segmenter("totalsegmentator-academic", None, 40)
-            # The open model needs none.
-            segmenter = worker.heart_segmenter("totalsegmentator", None, 40)
-        self.assertFalse(segmenter.has_academic_license)
         with patch.object(torch.cuda, "is_available", return_value=True), patch.object(
             SegmentChestTotalSegmentator, "_academic_license_is_valid",
             return_value=True,
@@ -155,9 +158,9 @@ class CardiacSimulationWorkerTests(unittest.TestCase):
             set(worker.TOTALSEGMENTATOR_TO_SIMPLEWARE),
             set(heart) - {146},
         )
-        self.assertEqual(
-            worker.SIMPLEWARE_ID_MAPS["totalsegmentator"],
+        self.assertIs(
             worker.SIMPLEWARE_ID_MAPS["totalsegmentator-academic"],
+            worker.TOTALSEGMENTATOR_TO_SIMPLEWARE,
         )
         source = np.zeros((3, 3, 3), np.uint8)
         source[0, 0, 0] = 142  # highres_ventricle_left -> 1
@@ -190,7 +193,7 @@ class CardiacSimulationWorkerTests(unittest.TestCase):
         source[0, 2, 2] = 6    # aorta in NV-Segment-CTMR: not heart
         image = itk.image_from_array(source)
         image.SetSpacing([0.5, 0.5, 2.0])
-        remapped = worker.remap_nvsegment_heart(image)
+        remapped = worker.remap_heart_labels(image, worker.NVSEGMENT_TO_SIMPLEWARE)
         out = itk.array_from_image(remapped)
         self.assertEqual(
             (out[0, 0, 0], out[1, 1, 1], out[2, 2, 2], out[0, 2, 2]), (1, 5, 6, 0)

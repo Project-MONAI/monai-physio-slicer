@@ -15,7 +15,7 @@ modules, both in Slicer's **Simulation** category:
 
 ![USD export of the sample models](docs/images/export-usd.png)
 
-![Respiratory simulation of the sample chest CT](docs/images/simulation.png)
+![Respiratory simulation of the sample chest CT (release 2026.11.1 module panel)](docs/images/simulation.png)
 
 **Status:** experimental. See [validation status](docs/VALIDATION.md) for the
 Slicer releases, platforms and GPUs it has been tested on.
@@ -58,7 +58,7 @@ Downloads happen only on these actions:
 | First respiratory **Apply** (asks first) | Pretrained lung-motion and registration networks, about 0.5 GB, into `~/.monai_physio/network_weights` | MONAI-Physio's model locations |
 | same | NV-Segment-CTMR weights, about 870 MB, into the Hugging Face cache | Hugging Face |
 | First cardiac **Apply** (asks first) | Pretrained Duke heart-motion network and heart shape model into `~/.monai_physio/network_weights` | MONAI-Physio's GitHub release |
-| First **Apply** with a TotalSegmentator heart segmenter | TotalSegmentator's models (`total`, `lung_vessels`, `body`, and with the academic license `heartchambers_highres` and `tissue_4_types`) into `~/.totalsegmentator` | TotalSegmentator's download locations |
+| First **Apply** with the TotalSegmentator heart segmenter (asks first) | TotalSegmentator's models (`total`, `lung_vessels`, `body`, `heartchambers_highres` and `tissue_4_types`), about 2 GB, into `~/.totalsegmentator` | TotalSegmentator's download locations |
 | First combined **Apply** (asks first) | Both pretrained networks above | as above |
 | **Download sample models** / **Download sample** | Sample model scene (80 MB) / chest CT (89 MB), cached | this repository's `Data` release |
 
@@ -82,9 +82,9 @@ Then:
 2. Pick a build in the **PyTorch** menu if needed (see Requirements) and click
    **Set up MONAI-Physio in Slicer...**. Setup uses Slicer's Python package
    manager and asks for confirmation before installing. Restart Slicer if
-   packages were installed or changed. The modules need MONAI-Physio
-   **2026.11.3** or newer; with an older version installed, Apply asks you to
-   run setup, which upgrades it.
+   packages were installed or changed. The modules need exactly MONAI-Physio
+   **2026.11.3**; with another version installed, Apply asks you to run
+   setup, which installs 2026.11.3.
 3. Work runs in Slicer's bundled `PythonSlicer`, using the same installed
    Python packages as Slicer while keeping the UI responsive.
 
@@ -180,8 +180,10 @@ writes a file; it is not Live Sync into a running Omniverse app.
 A voxel is kept when its center is inside the model, so the hexahedra's
 boundary is a staircase within half a voxel of the surface, not the smooth
 surface itself.
-Models must be closed surfaces; a model that encloses no voxel stops the
-export with an error. Volume meshes take one color per model (Slicer's scalar
+Models must be closed surfaces. A model that yields no cell (it encloses no
+voxel, or is thinner than one element so relaxation removes every
+tetrahedron) is left out of the file and named in the log; the export fails
+only if no model can be meshed. Volume meshes take one color per model (Slicer's scalar
 coloring is not carried over), and store the element size as
 `monai_physio:element_size_mm` custom data. The voxel grid of one model is
 limited to 30 million voxels.
@@ -240,7 +242,7 @@ copy from an earlier release is otherwise kept.
   The surfaces are always written (to the **VTK surface subfolder name**
   folder) and load as the **Lung surfaces** sequence,
   colored with Slicer's GenericAnatomyColors lung color. **Write an animated
-  USD file** adds the USD, in **Slicer colors** (the same lung color) or
+  USD file** (on by default) adds the USD, in **Slicer colors** (the same lung color) or
   **MONAI-Physio anatomy materials** (the lung OmniSurface material). **Write
   the 4D-CT** adds `CT/`, loaded as the **Lung 4D-CT** sequence; leaving it off
   skips the warping, the slowest and most memory-hungry part.
@@ -271,6 +273,24 @@ heartbeat** and **Beats per minute**) chooses how the heart is segmented. Every 
 Simpleware maps its heart labels onto the ASCardio ones the model was built
 from, which only approximates them, and runs on a CUDA GPU:
 
+- **TotalSegmentator heartchambers_highres (academic license)**, the default:
+  TotalSegmentator's `total` task plus its `heartchambers_highres` task, which
+  separates the myocardium and the four chambers, giving the ventricles the
+  model needs. That model is not openly available: it needs a TotalSegmentator
+  academic license (free, for non-commercial use; request one at
+  <https://backend.totalsegmentator.com/license-academic/>). A license already
+  set is used: one in TotalSegmentator's configuration (installed with
+  `totalseg_set_license -l <key>` in Slicer's Python, `PythonSlicer`, or stored
+  by an earlier run) or in the `MONAI_PHYSIO_TOTALSEGMENTATOR_LICENSE`
+  environment variable; the **TotalSegmentator license** field, shown with
+  this choice, then says so. Otherwise enter the key (`aca_...`) there. It is
+  passed to TotalSegmentator as `license_number` (TotalSegmentator then stores
+  it itself, so once is enough; the module does not save it, log it or put it
+  on a command line). **Apply** stops when no license is set, and the run stops
+  if TotalSegmentator rejects it, instead of quietly segmenting the heart as
+  one structure. The first run asks before TotalSegmentator downloads its
+  models (about 2 GB). The pulmonary artery it also segments has no
+  counterpart in the heart model and is left out.
 - **Simpleware Medical ASCardio**: the segmenter the heart shape model and
   network were built from, so it gives the geometry they expect. It needs a
   separate, commercial Synopsys Simpleware Medical installation; the editable
@@ -280,26 +300,6 @@ from, which only approximates them, and runs on a CUDA GPU:
   including the sample chest CT, it returns the heart without separate
   ventricles, so the fitted heart includes their cavities and the predicted
   motion is unreliable; the log warns when that happens.
-- **TotalSegmentator**: MONAI-Physio's TotalSegmentator segmenter without a
-  license. The open `total` task labels the heart as one structure, with no
-  chambers, so, as with NV-Segment-CTMR on a non-contrast CT, the fitted heart
-  includes the chamber cavities and the log warns that the motion is
-  unreliable.
-- **TotalSegmentator heartchambers_highres (academic license)**: adds
-  TotalSegmentator's `heartchambers_highres` task, which separates the
-  myocardium and the four chambers, giving the ventricles the model needs. That
-  model is not openly available: it needs a TotalSegmentator academic license
-  (free, for non-commercial use; request one at
-  <https://backend.totalsegmentator.com/license-academic/>). Either enter the
-  key (`aca_...`) in the optional **TotalSegmentator license** field, which
-  appears with this choice and is passed to TotalSegmentator as
-  `license_number` (TotalSegmentator then stores it itself, so once is enough;
-  the module does not save it, log it or put it on a command line), or install
-  it once with `totalseg_set_license -l <key>` in Slicer's Python
-  (`PythonSlicer`). The run
-  stops with that instruction when no license is installed, instead of
-  quietly segmenting the heart as one structure. The pulmonary artery it also
-  segments has no counterpart in the heart model and is left out.
 
 TotalSegmentator also runs its `lung_vessels` and `body` tasks, which these
 simulations do not use, so it takes longer than its heart labels alone would.
@@ -416,9 +416,10 @@ cmake --build build --target package
 
 ## Versions and releases
 
-Releases use MONAI-Physio's calendar versions: release `2026.11.1` requires
-MONAI-Physio 2026.11.1 or newer. Each release is tagged with its bare version
-(`2026.11.1`). The Slicer catalog builds `main` for Slicer Preview, and the
+Releases use MONAI-Physio's calendar versions, and each is tied to one
+MONAI-Physio release: release `2026.11.3` requires exactly MONAI-Physio
+2026.11.3, because MONAI-Physio's API can change between releases. Each
+release is tagged with its bare version (`2026.11.3`). The Slicer catalog builds `main` for Slicer Preview, and the
 `5.12` and `5.10` branches for those Slicer Stable releases. See
 [Submit to Slicer's Extensions Catalog](docs/SLICER_SUBMISSION.md) for the
 release steps and catalog entries, and

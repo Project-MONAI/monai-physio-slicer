@@ -10,8 +10,10 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 
-MINIMUM_MONAI_PHYSIO = "2026.11.3"
-REQUIREMENT = f"monai-physio>={MINIMUM_MONAI_PHYSIO}"
+# Each extension release is tied to the one MONAI-Physio release it was
+# written and tested against; its API can change between releases.
+MONAI_PHYSIO_VERSION = "2026.11.3"
+REQUIREMENT = f"monai-physio=={MONAI_PHYSIO_VERSION}"
 
 # PyTorch builds published on download.pytorch.org for CPython 3.12 (Windows
 # and Linux): version -> (matching torchvision, computation backends). CUDA
@@ -54,11 +56,11 @@ def monai_physio_problem() -> Optional[str]:
             "MONAI-Physio is not installed. Click 'Set up MONAI-Physio in "
             "Slicer...' first."
         )
-    if Version(version) < Version(MINIMUM_MONAI_PHYSIO):
+    if Version(version) != Version(MONAI_PHYSIO_VERSION):
         return (
             f"MONAI-Physio {version} is installed; these modules need "
-            f"{MINIMUM_MONAI_PHYSIO} or newer. Click 'Set up MONAI-Physio in "
-            "Slicer...' to update it."
+            f"{MONAI_PHYSIO_VERSION}. Click 'Set up MONAI-Physio in "
+            "Slicer...' to install it."
         )
     return None
 

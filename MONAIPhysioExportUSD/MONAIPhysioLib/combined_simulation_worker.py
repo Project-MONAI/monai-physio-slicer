@@ -13,7 +13,7 @@ PythonSlicer::
 
     python combined_simulation_worker.py --image CT.nrrd --name NAME
         --weights-dir DIR --vtp-dir DIR [--ct-dir DIR]
-        [--segmenter simpleware|nvsegment|totalsegmentator|totalsegmentator-academic]
+        [--segmenter totalsegmentator-academic|simpleware|nvsegment]
         [--simpleware-exe PATH]
         [--usd-dir DIR [--usd-colors slicer|anatomy]
             [--slicer-color R G B] [--slicer-heart-color R G B]]
@@ -81,11 +81,20 @@ DIRECTION_TRANSITION_MM = cardiac.EXTERIOR_DIRECTION_TRANSITION_MM
 # are Gaussian-smoothed, so carry no finer detail, and a full-resolution field
 # of a 512x512x526 scan costs 1.6 GB.
 DEFORMATION_FIELD_SCALE = 0.3
-# Shares of the progress bar: the child processes' fits (each child reports its
-# own 0-60 into the range given here), then the combined prediction.
-HEART_FIT_RANGE = (0.0, 50.0)
-LUNG_FIT_RANGE = (30.0, 80.0)
+# Shares of the progress bar: the heart fit, the lung fit, then the combined
+# prediction. Each fit runs in a child process that maps its own 0-100% onto the
+# --progress-range it is given but stops at CHILD_FIT_END%, when its fit is done.
+CHILD_FIT_END = 60.0
 PREDICT_START = 60
+
+
+def _fit_range(start: float, end: float) -> tuple[float, float]:
+    """The --progress-range whose first CHILD_FIT_END% spans start to end."""
+    return start, start + (end - start) * 100.0 / CHILD_FIT_END
+
+
+HEART_FIT_RANGE = _fit_range(0.0, 30.0)
+LUNG_FIT_RANGE = _fit_range(30.0, PREDICT_START)
 
 
 def heartbeats_per_cycle(
@@ -563,8 +572,8 @@ def main(argv: Optional[list[str]] = None) -> None:
     parser.add_argument("--cardiac-cycles-per-minute", type=float,
                         default=DEFAULT_BEATS_PER_MINUTE,
                         help="heart rate, rounded to whole beats per breath")
-    parser.add_argument("--segmenter", choices=cardiac.SEGMENTERS, default="simpleware",
-                        help="heart segmenter")
+    parser.add_argument("--segmenter", choices=cardiac.SEGMENTERS,
+                        default=cardiac.DEFAULT_SEGMENTER, help="heart segmenter")
     parser.add_argument("--simpleware-exe",
                         help="path to ConsoleSimplewareMedical.exe")
     parser.add_argument(
@@ -604,19 +613,6 @@ def main(argv: Optional[list[str]] = None) -> None:
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except SystemExit:
-        raise
-    except BaseException:
-        import traceback
+    from worker_main import run_worker
 
-        traceback.print_exc()
-        sys.stdout.flush()
-        sys.stderr.flush()
-        os._exit(1)
-    # Skip interpreter teardown, where background threads from heavy
-    # dependencies can keep the process (and the Slicer GUI) waiting.
-    sys.stdout.flush()
-    sys.stderr.flush()
-    os._exit(0)
+    run_worker(main)

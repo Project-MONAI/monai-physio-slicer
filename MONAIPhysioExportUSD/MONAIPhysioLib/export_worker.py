@@ -387,6 +387,10 @@ def relax_tetrahedra(
     )
 
 
+class UnmeshableModelError(ValueError):
+    """A model that yields no volume cell at the chosen resolution."""
+
+
 def _volume_mesh(
     stage: Any, path: str, polydata: Any, mesh_type: str, resolution: float,
     name: str, volume_tools: Any = None,
@@ -398,6 +402,9 @@ def _volume_mesh(
     hexahedra become a UsdGeom.Mesh of their boundary quads that also holds
     every point, with the cells in the custom int[] attribute
     physio:hexVertexIndices (8 per cell, VTK_HEXAHEDRON order).
+
+    Raises UnmeshableModelError, leaving the stage unchanged, if the model
+    yields no cell at this resolution.
     """
     import numpy as np
     from pxr import Sdf, UsdGeom, Vt
@@ -406,9 +413,9 @@ def _volume_mesh(
 
     mask, origin = voxelize(polydata, resolution)
     if not mask.any():
-        raise ValueError(
-            f"'{name}' holds no voxel at {resolution:g} mm, or its surface is "
-            "not closed; use a finer resolution."
+        raise UnmeshableModelError(
+            f"holds no {resolution:g} mm voxel; it is smaller than one "
+            "element or its surface is not closed"
         )
     points, cells = hexahedra(mask, origin, resolution)
     if mesh_type == "tetrahedra":
@@ -416,9 +423,9 @@ def _volume_mesh(
         if volume_tools is not None:
             points, tets = relax_tetrahedra(points, tets, polydata, volume_tools)
             if not len(tets):
-                raise ValueError(
-                    f"Relaxing '{name}' onto its surface removed every cell; "
-                    "use a finer resolution."
+                raise UnmeshableModelError(
+                    "relaxing onto its surface removed every cell; it is "
+                    f"thinner than one {resolution:g} mm element"
                 )
     stage.RemovePrim(path)
     usd_points = lps_points_to_usd(points)
@@ -475,7 +482,8 @@ def _convert(
     mesh_type "tetrahedra" or "hexahedra" replaces each surface with a volume
     mesh of resolution-millimeter elements (see _volume_mesh); those carry
     one color per model, as Slicer's per-point or per-cell colors do not
-    map onto the new cells.
+    map onto the new cells. A model too small or thin for one element is
+    left out and named in the output; if no model can be meshed, ValueError.
     """
     import pyvista as pv
     import vtk
@@ -518,6 +526,7 @@ def _convert(
             from monai_physio import ProcessVolumetricMesh
 
             volume_tools = ProcessVolumetricMesh(log_level=logging.WARNING)
+        meshed = []
         for index, (name, metadata, surface) in enumerate(
             zip(names, metadatas, polydata)
         ):
@@ -525,10 +534,29 @@ def _convert(
                 55 + 15 * index / len(names),
                 f"Meshing {mesh_type} ({index + 1} of {len(names)})",
             )
-            _volume_mesh(
-                stage, f"/World/SlicerModel/{name}", surface, mesh_type,
-                resolution, metadata["name"], volume_tools,
+            path = f"/World/SlicerModel/{name}"
+            try:
+                _volume_mesh(
+                    stage, path, surface, mesh_type, resolution,
+                    metadata["name"], volume_tools,
+                )
+                meshed.append(index)
+            except UnmeshableModelError as error:
+                # Leave the model out rather than mixing in its surface.
+                stage.RemovePrim(path)
+                print(f"Skipped '{metadata['name']}': {error}.", flush=True)
+        if not meshed:
+            raise ValueError(
+                f"No model could be meshed with {resolution:g} mm {mesh_type}."
             )
+        if len(meshed) < len(names):
+            print(
+                f"Skipped {len(names) - len(meshed)} of {len(names)} models "
+                "that could not be meshed; see above.",
+                flush=True,
+            )
+        names = [names[i] for i in meshed]
+        metadatas = [metadatas[i] for i in meshed]
     # Materials the converter made from colormaps; replaced below.
     looks_root = stage.GetPrimAtPath("/World/Looks")
     converter_looks = (
@@ -641,19 +669,6 @@ def main(argv: Optional[list[str]] = None) -> None:
 
 
 if __name__ == "__main__":
-    import sys
+    from worker_main import run_worker
 
-    try:
-        main()
-    except BaseException:
-        import traceback
-
-        traceback.print_exc()
-        sys.stdout.flush()
-        sys.stderr.flush()
-        os._exit(1)
-    # Work is done; skip interpreter teardown, where background threads from
-    # heavy dependencies can keep the process (and the Slicer GUI) waiting.
-    sys.stdout.flush()
-    sys.stderr.flush()
-    os._exit(0)
+    run_worker(main)
