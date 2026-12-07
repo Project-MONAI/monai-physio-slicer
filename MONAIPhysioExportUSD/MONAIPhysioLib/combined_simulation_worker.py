@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Simulate respiratory and cardiac motion together for one chest CT, for Slicer.
 
-Follows MONAI-Physio 2026.11's
+Follows MONAI-Physio 2026.12's
 ``tutorials/tutorial_13_combine_heart_and_lung_motion_chest_3d_ct.py`` on a CT
 the user selected in Slicer: the lungs and the heart are each fitted with their
 shape model and given their pretrained MeshGraphNet's motion, and the two
@@ -22,11 +22,36 @@ PythonSlicer::
 The segmentation and shape-model fit of each organ are the single-organ
 workers' (``respiratory_simulation_worker.py`` and
 ``cardiac_simulation_worker.py``, which document the segmenters), run one after
-the other in child processes. The motion is then composed as in tutorial 13:
-the heart's deformation is applied at the reference frame, the lungs' on top,
-and each rendered frame interpolates the grid of breath phases x heartbeat
-stages, with the heart beating independently of the breath. The sequence covers
-one breathing cycle and a whole number of heartbeats, so it loops seamlessly.
+the other in child processes. The motion is then composed in tutorial 13's
+order, the heartbeat at the reference frame and the breath on top, and each
+rendered frame interpolates the grid of breath phases x heartbeat stages, with
+the heart beating independently of the breath. The sequence covers one
+breathing cycle and a whole number of heartbeats, so it loops seamlessly.
+
+Unlike tutorial 13, which moves surfaces contoured from the labelmap through
+the smoothed fields, this worker animates the two fitted meshes, and each
+follows its own network's exact per-vertex surface for its own rhythm. The
+other rhythm moves it only through that rhythm's restricted field: the
+smoothed field that, outside the other organ, keeps the push along that
+organ's surface normal and, within its 2 mm slip layer, part of its sliding
+(see stage_transforms). With x a vertex of the fitted mesh, u_R,p and u_C,s
+the two networks' exact displacements at breath phase p and heartbeat stage
+s, and R_p and C_s the restricted forward fields:
+
+- heart: R_p(x + u_C,s(x)), the exact heart surface of stage s moved by the
+  breath, so the breath acts where the beat has taken each vertex;
+- lungs: C_s(x) + u_R,p(x), the fitted lung points pushed by the heart plus
+  the exact breathing displacement at the reference vertex. The network
+  predicts only at its own vertices, so this is the first-order approximation
+  of R(C(x)) = C_s(x) + u_R,p(C_s(x)): it leaves out
+  u_R,p(C_s(x)) - u_R,p(x), at most the breath's displacement gradient times
+  the heart's push. On a synthetic chest with a breath of 15-16 mm over the
+  lungs' 100 mm and a push of up to 3.4 mm at the pericardium,
+  tests/test_combined_simulation.py measures at most 0.3 mm.
+
+The CT is resampled through the restricted inverse fields,
+C_s^-1(R_p^-1(y)), so it follows the meshes across each organ's boundary but
+not along it, where the restriction has dropped most of the sliding.
 """
 
 from __future__ import annotations
@@ -69,17 +94,23 @@ USD_LABEL_NAMES = {LUNG_LABEL: "lung", HEART_LABEL: "heart"}
 RESPIRATORY_STAGES = respiratory.cycle_stages(10)
 CARDIAC_STAGES = respiratory.cycle_stages(10)
 # Values from tutorial 13. Each rhythm's surface displacements are spread by a
-# Gaussian into a continuous field; outside each organ MONAI-Physio fades the
-# motion over a distance proportional to the surface's own displacement. The
-# sliding at the pleura and pericardium is softened over a transition band that
-# starts just past the labels, as in cardiac_simulation_worker.
+# Gaussian into a continuous field, which moves the CT and the other organ but
+# not the rhythm's own mesh. Outside the organ, MONAI-Physio keeps only the
+# motion along its surface normal: the tangential sliding fades out across a
+# slip layer (the pleura or the pericardium; its default slip_layer_mm, 2 mm
+# but at least two voxels of the deformation grid, as in tutorial 13), and the
+# normal push fades to zero on one boundary shared by every stage (see
+# stage_transforms). The normal fade ratios are the single workers', tutorial
+# 13's 2 for both organs; they only set how far that boundary reaches (see
+# respiratory_simulation_worker.NORMAL_FADE_RATIO for what they bound and for
+# the folding that sliding can cause).
 RESPIRATORY_SIGMA_MM = 15.0
 CARDIAC_SIGMA_MM = 10.0
-DIRECTION_OFFSET_MM = cardiac.EXTERIOR_DIRECTION_OFFSET_MM
-DIRECTION_TRANSITION_MM = cardiac.EXTERIOR_DIRECTION_TRANSITION_MM
+RESPIRATORY_NORMAL_FADE_RATIO = respiratory.NORMAL_FADE_RATIO
+CARDIAC_NORMAL_FADE_RATIO = cardiac.NORMAL_FADE_RATIO
 # The deformation fields are sampled on the CT grid scaled by this factor: they
 # are Gaussian-smoothed, so carry no finer detail, and a full-resolution field
-# of a 512x512x526 scan costs 1.6 GB.
+# (three float64 components per voxel) of a 512x512x526 scan costs 3.3 GB.
 DEFORMATION_FIELD_SCALE = 0.3
 # Shares of the progress bar: the heart fit, the lung fit, then the combined
 # prediction. Each fit runs in a child process that maps its own 0-100% onto the
@@ -160,6 +191,28 @@ def binary_mask_on_grid(mask: Any, grid: Any, transform_tools: Any) -> Any:
     return result
 
 
+def exact_surface_points(deformed_surface: Any, reference: Any) -> Any:
+    """The points of a network's exact surface, checked against the animated mesh.
+
+    ``deformed_surface`` is MONAI-Physio's copy of the fitted reference mesh
+    with the network's displacements added to its points. Its points are
+    written as the vertices of ``reference``, the fitted mesh the worker
+    animates, so both must have the same vertices in the same order and the
+    same triangles.
+    """
+    import numpy as np
+
+    if deformed_surface.n_points != reference.n_points or not np.array_equal(
+        np.asarray(deformed_surface.faces), np.asarray(reference.faces)
+    ):
+        raise ValueError(
+            f"The network's surface ({deformed_surface.n_points} points, "
+            f"{deformed_surface.n_cells} cells) does not have the topology of the "
+            f"fitted mesh ({reference.n_points} points, {reference.n_cells} cells)."
+        )
+    return np.array(deformed_surface.points, dtype=np.float32)
+
+
 def stage_transforms(
     model_dir: Path,
     coefficients_file: Path,
@@ -174,17 +227,37 @@ def stage_transforms(
     start: float,
     end: float,
     log_level: int,
-) -> tuple[list[Any], list[Any]]:
-    """Infer one rhythm across ``stages`` as smoothed, normal-restricted fields.
+    normal_fade_ratio: float,
+    pushed: list[Any],
+) -> tuple[list[Any], list[list[Any]], list[Any]]:
+    """Infer one rhythm across ``stages``: its organ's surfaces and its push.
 
-    Tutorial 13's ``stage_transforms``. Each stage's forward field moves mesh
-    vertices from the reference frame to the stage; the inverse field, built
-    only when the CT is warped, is what resampling an image into that stage's
-    frame needs. Both are spread into continuous fields and restricted to the
-    motion along the organ's surface normal outside ``interior_mask``, fading to
-    zero over a distance proportional to the surface's displacement: the
+    Tutorial 13's ``stage_transforms``. Returns, for every stage:
+
+    - the points of the organ's exact surface: MONAI-Physio's
+      ``deformed_surface``, the points of ``fitted_reference_mesh_file`` (the
+      mesh the worker animates) plus the network's displacements, with no
+      smoothing;
+    - the points of each of ``pushed`` (point arrays of the other organ)
+      moved through the stage's restricted forward field;
+    - with ``with_inverse``, the stage's restricted inverse field, which is
+      what resampling the CT into the stage's frame needs.
+
+    MONAI-Physio's ``WorkflowInferMovement.stage_transform`` spreads the
+    displacements into a continuous field (Gaussian ``sigma_mm``) and, outside
+    ``interior_mask``, keeps the motion along the organ's surface normal; the
+    tangential sliding fades out across its default 2 mm slip layer. The
     surrounding tissue is pushed and pulled by the organ without being dragged
     along it.
+
+    Every stage of a direction fades that motion to zero on one shared
+    boundary: the edge of everything any stage displaces when faded over
+    ``normal_fade_ratio`` times its own normal displacement (MONAI-Physio's
+    ``create_zero_displacement_distance_map``, which builds each stage's
+    fields once more first).
+
+    The forward fields are applied here and not kept, so of each stage only
+    point arrays and, for the CT, the inverse field outlive it.
     """
     import numpy as np
     import pyvista as pv
@@ -202,16 +275,34 @@ def stage_transforms(
         ),
         log_level=log_level,
     )
-    restrict = transform_tools.restrict_deformation_field_to_normal_falloff_outside_mask
-    reference_points = np.asarray(
-        pv.read(str(fitted_reference_mesh_file)).points, dtype=np.float64
-    )
-    smooth = transform_tools.smooth_deformation_field_transform
-    forward_transforms: list[Any] = []
+    # One setting for both passes, the shared boundary and each stage.
+    infer.set_smoothing_sigma_mm(sigma_mm)
+    infer.set_normal_fade_ratio(normal_fade_ratio)
+    reference = pv.read(str(fitted_reference_mesh_file))
+    reference_points = np.asarray(reference.points, dtype=np.float64)
+    surfaces: list[Any] = []
+    pushed_points: list[list[Any]] = []
     inverse_transforms: list[Any] = []
     directions: tuple[Literal["forward", "inverse"], ...] = (
         ("forward", "inverse") if with_inverse else ("forward",)
     )
+    # The shared boundaries first: building them rebuilds and restricts every
+    # stage's fields, somewhat under half of the work.
+    boundary_share = 0.4 * (end - start) / len(directions)
+    zero_maps = {}
+    for index, direction in enumerate(directions):
+        boundary_start = start + index * boundary_share
+        progress(boundary_start, f"Finding where the {label} motion fades out")
+        phases.phase(boundary_start, boundary_start + boundary_share)
+        zero_maps[direction] = infer.create_zero_displacement_distance_map(
+            coefficients_file,
+            [float(stage) for stage in stages],
+            grid,
+            fitted_reference_mesh_file,
+            interior_mask,
+            direction=direction,
+        )
+    start += len(directions) * boundary_share
     share = (end - start) / len(stages)
     for index, stage in enumerate(stages):
         progress(start + index * share, f"Predicting {label} stage {index + 1}")
@@ -226,49 +317,44 @@ def stage_transforms(
             )
             for direction in directions
         }
-        forward = fields["forward"]
-        forward_transforms.append(
-            restrict(
-                smooth(
-                    forward["deformation_field"], sigma_mm, forward["weight_image"]
-                ).GetDisplacementField(),
-                smooth(
-                    forward["normal_image"], sigma_mm, forward["weight_image"]
-                ).GetDisplacementField(),
-                interior_mask,
-                DIRECTION_OFFSET_MM,
-                DIRECTION_TRANSITION_MM,
-            )
+        surfaces.append(
+            exact_surface_points(fields["forward"]["deformed_surface"], reference)
         )
+        # The fields just built are reused rather than predicted again. The
+        # mask is in the reference frame; stage_transform resamples it into
+        # the stage's own frame for the inverse field.
+        transforms = {
+            direction: infer.stage_transform(
+                coefficients_file,
+                float(stage),
+                grid,
+                fitted_reference_mesh_file,
+                direction=direction,
+                exterior_mask=interior_mask,
+                zero_displacement_distance_map=zero_maps[direction],
+                fields=fields.pop(direction),
+            )[0]
+            for direction in directions
+        }
+        pushed_points.append([
+            np.asarray(
+                transform_tools.transform_pvcontour(
+                    pv.PolyData(points), transforms["forward"]
+                ).points,
+                dtype=np.float32,
+            )
+            for points in pushed
+        ])
         if with_inverse:
-            inverse = fields["inverse"]
-            unrestricted = smooth(
-                inverse["deformation_field"], sigma_mm, inverse["weight_image"]
-            )
-            # The inverse field is indexed in the stage's own frame, so the
-            # reference-frame mask is resampled into it first.
-            inverse_transforms.append(
-                restrict(
-                    unrestricted.GetDisplacementField(),
-                    smooth(
-                        inverse["normal_image"], sigma_mm, inverse["weight_image"]
-                    ).GetDisplacementField(),
-                    transform_tools.transform_image(interior_mask, unrestricted, grid),
-                    DIRECTION_OFFSET_MM,
-                    DIRECTION_TRANSITION_MM,
-                )
-            )
-        predicted = (
-            np.asarray(forward["deformed_surface"].points, dtype=np.float64)
-            - reference_points
-        )
+            inverse_transforms.append(transforms["inverse"])
+        predicted = np.asarray(surfaces[-1], dtype=np.float64) - reference_points
         print(
             f"{label} stage {stage:.2f}: max "
             f"{float(np.linalg.norm(predicted, axis=1).max()):.2f} mm predicted",
             flush=True,
         )
-        del fields, forward
-    return forward_transforms, inverse_transforms
+        del fields, transforms
+    return surfaces, pushed_points, inverse_transforms
 
 
 def organ_frame(mesh: Any, points: Any, label: int) -> Any:
@@ -378,54 +464,53 @@ def run(
     phases = PhaseProgress()
     MONAIPhysioBase.set_progress_callback(phases)
     with_ct = ct_dir is not None
-    respiratory_forward, respiratory_inverse = stage_transforms(
-        lung_model_dir, lung_coefficients_file, lung_mesh_file, RESPIRATORY_STAGES,
-        RESPIRATORY_SIGMA_MM, lung_interior, grid, with_ct,
-        "respiratory", phases, PREDICT_START, 68, log_level,
-    )
-    cardiac_forward, cardiac_inverse = stage_transforms(
-        heart_model_dir, heart_coefficients_file, heart_mesh_file, CARDIAC_STAGES,
-        CARDIAC_SIGMA_MM, heart_interior, grid, with_ct,
-        "cardiac", phases, 68, 76, log_level,
-    )
-    n_phases, n_stages = len(respiratory_forward), len(cardiac_forward)
-
-    # The heart's motion first, at the reference frame where its fields are
-    # defined, then each breath phase's on top: one set of vertex positions per
-    # (phase, stage), lungs then heart.
-    progress(76, "Combining the two motions")
     lung_mesh = pv.read(str(lung_mesh_file))
     heart_mesh = pv.read(str(heart_mesh_file))
     n_lung_points = lung_mesh.n_points
-    cardiac_surfaces = [
-        (
-            transform_tools.transform_pvcontour(lung_mesh, transform),
-            transform_tools.transform_pvcontour(heart_mesh, transform),
-        )
-        for transform in cardiac_forward
-    ]
+    lung_reference = np.asarray(lung_mesh.points, dtype=np.float32)
+    # The heartbeat first, at the reference frame where its fields are
+    # defined: the heart's exact surface at every stage, and the fitted lung
+    # points pushed by it, C_s(x).
+    heart_surfaces, lungs_pushed, cardiac_inverse = stage_transforms(
+        heart_model_dir, heart_coefficients_file, heart_mesh_file, CARDIAC_STAGES,
+        CARDIAC_SIGMA_MM, heart_interior, grid, with_ct,
+        "cardiac", phases, PREDICT_START, 68, log_level,
+        CARDIAC_NORMAL_FADE_RATIO, [lung_reference],
+    )
+    # Then the breath on top: the lungs' exact surface at every phase, and
+    # every stage's heart surface pushed by it, R_p(x + u_C,s(x)).
+    lung_surfaces, hearts_pushed, respiratory_inverse = stage_transforms(
+        lung_model_dir, lung_coefficients_file, lung_mesh_file, RESPIRATORY_STAGES,
+        RESPIRATORY_SIGMA_MM, lung_interior, grid, with_ct,
+        "respiratory", phases, 68, 76, log_level,
+        RESPIRATORY_NORMAL_FADE_RATIO, heart_surfaces,
+    )
+    del heart_surfaces
+    n_phases, n_stages = len(lung_surfaces), len(lungs_pushed)
+
+    # One set of vertex positions per (phase, stage), lungs then heart. The
+    # lungs add the breath's exact displacement at the reference vertex to the
+    # pushed point, C_s(x) + u_R,p(x): the first-order approximation of
+    # R_p(C_s(x)), since the network predicts only at its own vertices.
+    progress(76, "Combining the two motions")
     warped_points = [
         [
-            np.concatenate(
-                [
-                    np.asarray(
-                        transform_tools.transform_pvcontour(surface, transform).points,
-                        dtype=np.float32,
-                    )
-                    for surface in organs
-                ]
-            )
-            for organs in cardiac_surfaces
+            np.concatenate([pushed + breath, hearts_pushed[phase][stage]])
+            for stage, (pushed,) in enumerate(lungs_pushed)
         ]
-        for transform in respiratory_forward
+        for phase, breath in enumerate(
+            surface - lung_reference for surface in lung_surfaces
+        )
     ]
-    del cardiac_surfaces, cardiac_forward, respiratory_forward
+    del lungs_pushed, lung_surfaces, hearts_pushed
 
     # The image counterpart, one inverse field per (phase, stage): resampling
     # maps each output point back through the transform, so the CT is carried
     # through cardiac^-1(respiratory^-1(x)), and ITK applies the last-added
     # transform first. Blending the fields per frame is affine, as the vertex
-    # blend is, so the warped CT tracks the surfaces. Built lazily, and only the
+    # blend is, so the warped CT follows the surfaces across their boundary
+    # (their motion along the normal); along it, the restricted fields have
+    # dropped most of the sliding each mesh keeps. Built lazily, and only the
     # two phases bracketing the current frame are kept.
     field_cache: dict[tuple[int, int], Any] = {}
 
@@ -497,18 +582,18 @@ def run(
     if usd_dir is not None:
         progress(94, f"Writing the USD with {usd_colors} colors")
         phases.phase(94, 99)
+        usd_workflow = WorkflowConvertVTKToUSD(log_level=log_level)
+        usd_workflow.set_appearance("anatomy" if usd_colors == "anatomy" else "solid")
+        usd_workflow.set_solid_color(tuple(lung_color))
+        usd_workflow.set_label_names(USD_LABEL_NAMES)
+        usd_workflow.set_separate_by_connectivity(False)
+        usd_workflow.set_frames_per_second(fps)
         usd_file = str(
-            WorkflowConvertVTKToUSD(
+            usd_workflow.process(
                 input_meshes=usd_frames,
                 usd_project_name=usd_name or f"{name}_{USD_NAME_SUFFIX}.usd",
                 output_directory=usd_dir,
-                appearance="anatomy" if usd_colors == "anatomy" else "solid",
-                solid_color=tuple(lung_color),
-                label_names=USD_LABEL_NAMES,
-                separate_by_connectivity=False,
-                frames_per_second=fps,
-                log_level=log_level,
-            ).process()["usd_file"]
+            )["usd_file"]
         )
         if usd_colors != "anatomy":
             color_heart_prims(usd_file, tuple(heart_color), frames)

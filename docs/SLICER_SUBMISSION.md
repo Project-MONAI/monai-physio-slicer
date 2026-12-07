@@ -53,8 +53,8 @@ many repositories: every MONAI-Physio repository there starts with
 
 ## Versions and releases
 
-Versions follow MONAI-Physio's calendar versions: release `2026.11.3`
-requires exactly MONAI-Physio 2026.11.3 (`MONAI_PHYSIO_VERSION` in
+Versions follow MONAI-Physio's calendar versions: release `2026.12.0`
+requires exactly MONAI-Physio 2026.12.0 (`MONAI_PHYSIO_VERSION` in
 [runtime.py](../MONAIPhysioExportUSD/MONAIPhysioLib/runtime.py) and
 `Resources/requirements.txt`). Slicer does
 not use a version number for extensions; each package is named after the

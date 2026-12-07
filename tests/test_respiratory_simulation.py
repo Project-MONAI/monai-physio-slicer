@@ -2,11 +2,15 @@
 """Respiratory simulation worker arguments, without running the network."""
 
 import importlib.util
+import json
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import motion_network_stub as stub
+
+HAS_RUNTIME = stub.HAS_RUNTIME
 ROOT = Path(__file__).resolve().parents[1]
 path = ROOT / "MONAIPhysioExportUSD/MONAIPhysioLib/respiratory_simulation_worker.py"
 spec = importlib.util.spec_from_file_location("respiratory_simulation_worker", path)
@@ -253,32 +257,273 @@ class RespiratorySimulationWorkerTests(unittest.TestCase):
         # isotropic: 200 x 200 x 200.
         self.assertLess(int(np.prod(grid.GetLargestPossibleRegion().GetSize())), 30 ** 3)
 
-    def test_predict_stages_runs_one_stage_per_call(self) -> None:
+    def test_predict_stages_shares_one_fade_boundary_only_when_warping(self) -> None:
         import contextlib
         import io
 
-        calls = []
+        class Movement:
+            def __init__(self):
+                self.calls = []
 
-        class Infer:
-            def process_time_series(self, stages, **arguments):
-                calls.append((stages, arguments))
-                tag = f"s{int(stages[0] * 100):03d}"
-                return {
-                    "predicted_surfaces": [f"{tag}.vtp"], "warped_images": [f"{tag}.mha"],
-                    "stage_meshes": [tag], "transforms": ["large field"],
-                }
+            def set_return_transforms(self, value):
+                self.calls.append(("return_transforms", value))
 
+            def set_shared_fade_boundary(self, value):
+                self.calls.append(("shared_fade_boundary", value))
+
+            def process_time_series(self, **arguments):
+                self.calls.append(("process_time_series", arguments))
+                return {"predicted_surfaces": ["s000.vtp"]}
+
+        arguments = {
+            "shape_parameters": "p.json", "stages": [0.0, 0.5],
+            "output_directory": "o", "fitted_reference_mesh": "m.vtp",
+            "reference_image": "ct", "exterior_mask": "mask",
+        }
+        # One call over every stage, keeping no dense field; with a CT warped
+        # outside a mask, every stage fades to one boundary MONAI-Physio
+        # builds over all of them.
+        movement = Movement()
         with contextlib.redirect_stdout(io.StringIO()):
             result = worker.predict_stages(
-                Infer(), [0.0, 0.5], worker.PhaseProgress(), 60, 90, output_directory="o"
+                movement, worker.PhaseProgress(), 60, 90, **arguments
             )
-        self.assertEqual(calls, [([0.0], {"output_directory": "o"}),
-                                 ([0.5], {"output_directory": "o"})])
-        self.assertEqual(result, {
-            "predicted_surfaces": ["s000.vtp", "s050.vtp"],
-            "warped_images": ["s000.mha", "s050.mha"],
-            "stage_meshes": ["s000", "s050"],
-        })
+        self.assertEqual(result, {"predicted_surfaces": ["s000.vtp"]})
+        self.assertEqual(movement.calls, [
+            ("return_transforms", False),
+            ("shared_fade_boundary", True),
+            ("process_time_series", arguments),
+        ])
+
+        # Without a CT to warp, or without a mask, there is no boundary to share.
+        for missing in ("reference_image", "exterior_mask"):
+            movement = Movement()
+            with contextlib.redirect_stdout(io.StringIO()):
+                worker.predict_stages(
+                    movement, worker.PhaseProgress(), 60, 90,
+                    **dict(arguments, **{missing: None}),
+                )
+            self.assertIn(("shared_fade_boundary", False), movement.calls)
+
+
+@unittest.skipUnless(HAS_RUNTIME, "needs MONAI-Physio, OpenUSD and PyVista")
+class RespiratoryFitTests(unittest.TestCase):
+    """The fit phase on a synthetic chest, with a stand-in segmenter.
+
+    MONAI-Physio's surface and shape-model fit workflows are replaced by mocks
+    autospecced from the installed MONAI-Physio, so a method or keyword it
+    does not have fails here. Selecting the lobes, combining their surfaces,
+    cropping, resampling and writing the mask are the worker's own and run for
+    real.
+    """
+
+    def test_fit_phase_drives_the_surface_and_fit_workflows(self) -> None:
+        import contextlib
+        import io
+        import logging
+
+        import itk
+        import monai_physio
+        import numpy as np
+        import pyvista as pv
+        from monai_physio import SegmentNVSegmentCTMRI
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        vtp = root / "vtp"
+        image_file = root / "ct.mha"
+        itk.imwrite(stub.ct_image(), str(image_file))
+        mean_surface, pca_model = stub.write_shape_model(
+            root / worker.WEIGHTS_SUBFOLDER
+        )
+
+        class Segmenter:
+            taxonomy = SegmentNVSegmentCTMRI(log_level=40).taxonomy
+
+        # NV-Segment-CTMR ids: two right lobes (30 upper, 32 lower) split at
+        # the sphere's centre, and the airway (132), a lung label but no lobe.
+        x = stub.voxel_centres()[0]
+        lungs = itk.array_from_image(stub.sphere_mask()) > 0
+        labels = np.where(lungs, 30, 0).astype(np.uint8)
+        labels[lungs & (x > stub.CENTRE[0])] = 32
+        labels[0, 0, :] = 132
+        labelmap = stub.on_grid(labels)
+        upper = pv.Sphere(radius=10.0, center=stub.CENTRE)
+        lower = pv.Sphere(radius=12.0, center=stub.CENTRE)
+        airway = pv.Sphere(radius=3.0, center=stub.ORIGIN)
+        fitted = pv.Sphere(radius=stub.RADIUS - 1.0, center=stub.CENTRE)
+        with (
+            patch.object(worker, "lung_segmenter", return_value=Segmenter()) as choose,
+            patch.object(monai_physio, "DownloadData", autospec=True) as download,
+            patch.object(
+                monai_physio, "WorkflowConvertImageToVTK", autospec=True
+            ) as surfaces,
+            patch.object(
+                monai_physio, "WorkflowFitStatisticalModelToPatient", autospec=True
+            ) as fit,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            surfaces.return_value.process.return_value = {
+                "label_surfaces": {
+                    "lung_upper_lobe_right": upper,
+                    "lung_lower_lobe_right": lower,
+                    "airway": airway,
+                },
+                "labelmap": labelmap,
+            }
+            fit.return_value.process.return_value = {"fitted_reference_mesh": fitted}
+            fit.return_value.pca_coefficients = np.array([0.5, -0.25])
+            result = worker.run(image_file, "Chest", root, vtp, phase="fit")
+
+        self.assertEqual(result, {})
+        choose.assert_called_once_with(logging.INFO)
+        download.download_physicsnemo_mgn_lung_motion_data.assert_not_called()
+
+        self.assertIsInstance(
+            surfaces.call_args.kwargs["segmentation_method"], Segmenter
+        )
+        surface_workflow = surfaces.return_value
+        surface_workflow.set_surface_reduction_rate.assert_called_once_with(
+            worker.SURFACE_REDUCTION_RATE
+        )
+        surface_workflow.set_extract_label_surfaces.assert_called_once_with(True)
+        surface_workflow.set_extract_group_surfaces.assert_called_once_with(False)
+        segmented = surface_workflow.process.call_args.kwargs
+        self.assertEqual(segmented["anatomy_groups"], [worker.ANATOMY_GROUP])
+        stub.assert_same_grid(self, segmented["input_image"], stub.ct_image())
+
+        self.assertEqual(fit.call_args.kwargs["template_model"].n_points,
+                         mean_surface.n_points)
+        fitter = fit.return_value
+        fitter.set_use_pca_registration.assert_called_once_with(
+            use_pca_registration=True, pca_model=pca_model,
+            number_of_pca_components=worker.NUMBER_OF_PCA_COMPONENTS,
+            use_surface=False,
+        )
+        fitter.set_icp_transform_type.assert_called_once_with("Affine")
+        fitter.set_mask_dilation_mm.assert_called_once_with(worker.MASK_DILATION_MM)
+        fitter.set_distance_squared_max.assert_called_once_with(
+            worker.DISTANCEMAP_SQUARED_MAX
+        )
+        inputs = fitter.process.call_args.kwargs
+        # The two lobes, not the airway, make the surface the model is fitted to.
+        (lung_surface,) = inputs["patient_models"]
+        self.assertEqual(lung_surface.n_points, upper.n_points + lower.n_points)
+        self.assertEqual(
+            tuple(inputs["patient_image"].GetSpacing()), (worker.FIT_SPACING_MM,) * 3
+        )
+        lobes_only = (np.isin(labels, [30, 32])).astype(np.uint8)
+        stub.assert_same_grid(self, inputs["patient_labelmap"], stub.ct_image())
+        np.testing.assert_array_equal(
+            itk.array_from_image(inputs["patient_labelmap"]), lobes_only
+        )
+
+        self.assertEqual(
+            json.loads((vtp / "Chest_surface.json").read_text()), [0.5, -0.25]
+        )
+        self.assertEqual(
+            pv.read(str(vtp / "Chest_ssm_surface.vtp")).n_points, fitted.n_points
+        )
+        self.assertEqual(
+            pv.read(str(vtp / "Chest_lung_surface.vtp")).n_points,
+            lung_surface.n_points,
+        )
+        mask = itk.imread(str(vtp / "Chest_lung_mask.mha"))
+        stub.assert_same_grid(self, mask, stub.ct_image())
+        np.testing.assert_array_equal(itk.array_from_image(mask), lobes_only)
+
+
+@unittest.skipUnless(HAS_RUNTIME, "needs MONAI-Physio, OpenUSD and PyVista")
+class RespiratoryPredictionTests(unittest.TestCase):
+    """The predict phase on a synthetic chest, with a stand-in network.
+
+    MONAI-Physio's own WorkflowInferMovement and WorkflowConvertVTKToUSD run,
+    so these check that the worker drives the installed MONAI-Physio's API.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.vtp, self.ct, self.usd = root / "vtp", root / "ct", root / "usd"
+        self.image_file = root / "ct.mha"
+        self.mesh = stub.write_fit(
+            self.vtp, self.image_file, "Chest_surface.json",
+            "Chest_ssm_surface.vtp", "Chest_lung_mask.mha",
+        )
+
+    def predict(self, **options):
+        import contextlib
+        import io
+
+        from monai_physio import WorkflowInferMovement
+
+        boundary = WorkflowInferMovement.create_zero_displacement_distance_map
+        with (
+            stub.radial_network(self.mesh),
+            patch.object(worker, "predict_stages", wraps=worker.predict_stages) as run,
+            patch.object(
+                WorkflowInferMovement, "create_zero_displacement_distance_map",
+                autospec=True, side_effect=boundary,
+            ) as shared,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            result = worker.run(
+                self.image_file, "Chest", Path(self.tmp.name), self.vtp,
+                frames=2, phase="predict", **options,
+            )
+        return result, run.call_args[0][0], shared
+
+    def test_ct_warp_and_usd(self) -> None:
+        import itk
+        import numpy as np
+        import pyvista as pv
+        from pxr import Usd
+
+        result, movement, shared = self.predict(ct_dir=self.ct, usd_dir=self.usd)
+        self.assertEqual(movement.smoothing_sigma_mm, worker.SMOOTHING_SIGMA_MM)
+        self.assertEqual(movement.normal_fade_ratio, worker.NORMAL_FADE_RATIO)
+        self.assertEqual(movement.slip_layer_mm, 2.0)
+        self.assertEqual(movement.warp_background_value, -1000.0)
+        # One boundary over both stages, then the stages fade to it.
+        self.assertEqual(shared.call_count, 1)
+        self.assertEqual(list(shared.call_args[0][2]), [0.0, 0.5])
+
+        self.assertEqual(result["stages"], [0.0, 0.5])
+        self.assertEqual(
+            json.loads((self.vtp / "result.json").read_text()), result
+        )
+        moved = np.asarray(pv.read(result["surfaces"][1]).points)
+        grown = 2.5 * (np.asarray(self.mesh.points) - stub.CENTRE) / stub.RADIUS
+        np.testing.assert_allclose(moved - self.mesh.points, grown, atol=1e-3)
+
+        self.assertEqual(
+            [Path(f).name for f in result["images"]],
+            ["Chest_s000_ct.mha", "Chest_s050_ct.mha"],
+        )
+        original = itk.array_from_image(stub.ct_image()).astype(float)
+        warped = [itk.imread(f) for f in result["images"]]
+        for image in warped:
+            stub.assert_same_grid(self, image, stub.ct_image())
+        still, grown_ct = (itk.array_from_image(i).astype(float) for i in warped)
+        np.testing.assert_allclose(still, original, atol=1.0)
+        # The lung grows, so the CT moves inside it but not far beyond it.
+        self.assertGreater(np.abs(grown_ct - original).max(), 1.0)
+        corner = (slice(0, 3),) * 3
+        np.testing.assert_allclose(grown_ct[corner], original[corner], atol=1.0)
+
+        self.assertEqual(Path(result["usd"]).name, "Chest_respiration.usd")
+        stage = Usd.Stage.Open(result["usd"])
+        self.assertEqual(stage.GetEndTimeCode(), 1)
+
+    def test_without_ct_nothing_is_warped(self) -> None:
+        result, movement, shared = self.predict()
+        self.assertFalse(movement.shared_fade_boundary)
+        self.assertEqual(shared.call_count, 0)
+        self.assertEqual(result["images"], [])
+        self.assertEqual(len(result["surfaces"]), 2)
+        self.assertIsNone(result["usd"])
 
 
 if __name__ == "__main__":

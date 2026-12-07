@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Simulate cardiac motion for one chest CT, for Slicer.
 
-Follows MONAI-Physio 2026.11's
+Follows MONAI-Physio 2026.12's
 ``tutorials/tutorial_00_infer_cardiac_motion_duke_heart_4d_labelmaps.ipynb``
 (fit the Duke heart shape model, predict a cardiac cycle with the pretrained
 MeshGraphNet) on a CT the user selected in Slicer, segmenting the heart the way
@@ -69,7 +69,7 @@ USD_COLORS = ("slicer", "anatomy")
 SLICER_HEART_COLOR = (206 / 255, 110 / 255, 84 / 255)
 WEIGHTS_SUBFOLDER = "physicsnemo_mgn_duke_heart_motion"
 
-# Values from tutorials/parameters_duke_heart_4d_labelmaps.py (2026.11.1).
+# Values from tutorials/parameters_duke_heart_4d_labelmaps.py.
 ICP_TRANSFORM_TYPE = "Similarity"
 MASK_DILATION_MM = 10.0
 DISTANCEMAP_SQUARED_MAX = (1.25 * 10.0) ** 2
@@ -87,12 +87,18 @@ WHOLE_HEART_NAME = "heart_minus_interior_chambers"
 # tutorials register heart frames on a 1 mm grid.
 FIT_MARGIN_MM = 40.0
 FIT_SPACING_MM = 1.0
-# Values from tutorial 13. Outside the heart MONAI-Physio fades the motion over
-# a distance proportional to the heart surface's own displacement, so the
-# surrounding tissue follows the heart into the space it vacates.
+# The smoothing is tutorial 13's. When the CT is warped, MONAI-Physio keeps
+# only the motion along the heart's surface normal outside it: the tangential
+# sliding fades out across a slip layer (the pericardium; MONAI-Physio's
+# default slip_layer_mm, 2 mm but at least two voxels, as in tutorial 13), and
+# the normal push then fades to zero on one boundary shared by every stage
+# (predict_stages). NORMAL_FADE_RATIO only sets how far that boundary reaches,
+# as for the lungs; see respiratory_simulation_worker.NORMAL_FADE_RATIO for
+# what the ratio bounds and for the folding that sliding can cause.
 SMOOTHING_SIGMA_MM = 10.0
-EXTERIOR_DIRECTION_OFFSET_MM = 3.0
-EXTERIOR_DIRECTION_TRANSITION_MM = 5.0
+# Tutorial 13's normal fade ratio for the heart (MONAI-Physio's default, which
+# tutorial 13 uses for both organs).
+NORMAL_FADE_RATIO = 2.0
 
 # NV-Segment-CTMR heart ids -> the Simpleware ids the model was built from.
 # The left atrial appendage is part of the left atrial cavity; the whole-heart
@@ -272,7 +278,7 @@ def run(
         progress(1, "Loading the CT and pretrained network")
         if not (model_dir / "mgn_stage_model.pt").exists():
             progress(2, f"Downloading the pretrained network into {weights_dir}")
-            DownloadData.DownloadPhysicsNeMoMGNDukeHeartMotionData(weights_dir)
+            DownloadData.download_physicsnemo_mgn_duke_heart_motion_data(weights_dir)
         pca_model_file = model_dir / "pca_model.json"
         pca_mean_file = model_dir / "pca_mean_surface.vtp"
         for required in (model_dir / "mgn_stage_model.pt", pca_model_file, pca_mean_file):
@@ -315,14 +321,14 @@ def run(
         # The structure the shape model describes: the heart minus its chamber
         # cavities and great vessels. The Simpleware segmenter only supplies the
         # label names here; nothing is segmented again.
-        surface_result = WorkflowConvertImageToVTK(
+        surface_workflow = WorkflowConvertImageToVTK(
             SegmentHeartSimplewareTrimmedBranches(log_level=log_level),
             log_level=log_level,
-        ).process(
-            labelmap_image=heart_labelmap,
-            groups={WHOLE_HEART_NAME: wall_ids},
-            isotropic_spacing_mm=SURFACE_SPACING_MM,
-            smoothing_iterations=SURFACE_SMOOTHING_ITERATIONS,
+        )
+        surface_workflow.set_isotropic_spacing_mm(SURFACE_SPACING_MM)
+        surface_workflow.set_smoothing_iterations(SURFACE_SMOOTHING_ITERATIONS)
+        surface_result = surface_workflow.process(
+            labelmap_image=heart_labelmap, groups={WHOLE_HEART_NAME: wall_ids}
         )
         heart_surface = cast(pv.PolyData, surface_result["surfaces"][WHOLE_HEART_NAME])
         heart_surface.save(str(vtp_dir / f"{name}_heart_surface.vtp"))
@@ -334,9 +340,6 @@ def run(
         )
         fit_workflow = WorkflowFitStatisticalModelToPatient(
             template_model=pca_mean_surface,
-            patient_models=[heart_surface],
-            patient_image=fit_image,
-            patient_labelmap=heart_labelmap,
             labelmap_interior_object_ids=INTERIOR_OBJECT_IDS,
             log_level=log_level,
         )
@@ -348,8 +351,12 @@ def run(
         )
         fit_workflow.set_icp_transform_type(ICP_TRANSFORM_TYPE)
         fit_workflow.set_mask_dilation_mm(MASK_DILATION_MM)
-        fit_workflow.set_distancemap_squared_max(DISTANCEMAP_SQUARED_MAX)
-        fit_result = fit_workflow.process()
+        fit_workflow.set_distance_squared_max(DISTANCEMAP_SQUARED_MAX)
+        fit_result = fit_workflow.process(
+            patient_models=[heart_surface],
+            patient_image=fit_image,
+            patient_labelmap=heart_labelmap,
+        )
         pca_coefficients = fit_workflow.pca_coefficients
         assert pca_coefficients is not None
         with pca_coefficients_file.open(mode="w", encoding="utf-8") as f:
@@ -380,22 +387,24 @@ def run(
         60, f"Predicting {frames} cardiac stages"
         + (" and warping the CT" if ct_dir else "")
     )
-    infer_workflow = WorkflowInferPhysicsNeMo(
-        model_directory=model_dir, epoch=None, log_level=log_level
+    movement = WorkflowInferMovement(
+        WorkflowInferPhysicsNeMo(
+            model_directory=model_dir, epoch=None, log_level=log_level
+        ),
+        log_level=log_level,
     )
+    movement.set_warp_interpolation("linear")
+    movement.set_warp_background_value(-1000.0)
+    movement.set_smoothing_sigma_mm(SMOOTHING_SIGMA_MM)
+    movement.set_normal_fade_ratio(NORMAL_FADE_RATIO)
     infer_result = predict_stages(
-        WorkflowInferMovement(infer_workflow, log_level=log_level),
-        stages, phases, 60, predict_end,
+        movement, phases, 60, predict_end,
         shape_parameters=pca_coefficients_file,
+        stages=stages,
         output_directory=vtp_dir,
         fitted_reference_mesh=fitted_reference_mesh_file,
         reference_image=patient_image if ct_dir else None,
-        warp_interpolation="linear",
-        warp_background_value=-1000.0,
-        smoothing_sigma_mm=SMOOTHING_SIGMA_MM,
         exterior_mask=heart_mask if ct_dir else None,
-        exterior_direction_offset_mm=EXTERIOR_DIRECTION_OFFSET_MM,
-        exterior_direction_transition_mm=EXTERIOR_DIRECTION_TRANSITION_MM,
     )
     images = []
     if ct_dir is not None:
@@ -408,19 +417,20 @@ def run(
     if usd_dir is not None:
         progress(predict_end, f"Writing the USD with {usd_colors} colors")
         phases.phase(predict_end, 99)
-        usd_workflow = WorkflowConvertVTKToUSD(
-            input_meshes=infer_result["stage_meshes"],
-            usd_project_name=usd_name or f"{name}_heartbeat.usd",
-            output_directory=usd_dir,
-            appearance="anatomy" if usd_colors == "anatomy" else "solid",
-            anatomy_type="heart" if usd_colors == "anatomy" else None,
-            solid_color=tuple(slicer_color),
-            # The shape model is one structure: keep each frame whole.
-            separate_by_connectivity=False,
-            frames_per_second=fps,
-            log_level=log_level,
+        usd_workflow = WorkflowConvertVTKToUSD(log_level=log_level)
+        usd_workflow.set_appearance("anatomy" if usd_colors == "anatomy" else "solid")
+        usd_workflow.set_anatomy_type("heart" if usd_colors == "anatomy" else None)
+        usd_workflow.set_solid_color(tuple(slicer_color))
+        # The shape model is one structure: keep each frame whole.
+        usd_workflow.set_separate_by_connectivity(False)
+        usd_workflow.set_frames_per_second(fps)
+        usd_file = str(
+            usd_workflow.process(
+                input_meshes=infer_result["stage_meshes"],
+                usd_project_name=usd_name or f"{name}_heartbeat.usd",
+                output_directory=usd_dir,
+            )["usd_file"]
         )
-        usd_file = str(usd_workflow.process()["usd_file"])
 
     MONAIPhysioBase.set_progress_callback(None)
     result = {
