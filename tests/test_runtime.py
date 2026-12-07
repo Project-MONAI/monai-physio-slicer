@@ -32,13 +32,13 @@ class RuntimeTests(unittest.TestCase):
                 return version
             return patch.object(runtime.importlib.metadata, "version", lookup)
 
-        self.assertEqual(runtime.REQUIREMENT, "monai-physio==2026.11.3")
+        self.assertEqual(runtime.REQUIREMENT, "monai-physio==2026.12.0")
         for version, problem in (
             (None, "not installed"),
             ("2026.9.1", "2026.9.1 is installed"),
-            ("2026.11.2", "2026.11.2 is installed"),
-            ("2026.11.3", None),
-            ("2026.11.4", "2026.11.4 is installed"),
+            ("2026.11.3", "2026.11.3 is installed"),
+            ("2026.12.0", None),
+            ("2026.12.1", "2026.12.1 is installed"),
             ("2027.1.0", "2027.1.0 is installed"),
         ):
             with self.subTest(version=version), installed(version):

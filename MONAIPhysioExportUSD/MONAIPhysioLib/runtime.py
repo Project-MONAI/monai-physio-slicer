@@ -12,7 +12,7 @@ from typing import Any, Callable, Optional
 
 # Each extension release is tied to the one MONAI-Physio release it was
 # written and tested against; its API can change between releases.
-MONAI_PHYSIO_VERSION = "2026.11.3"
+MONAI_PHYSIO_VERSION = "2026.12.0"
 REQUIREMENT = f"monai-physio=={MONAI_PHYSIO_VERSION}"
 
 # PyTorch builds published on download.pytorch.org for CPython 3.12 (Windows

@@ -83,8 +83,8 @@ Then:
    **Set up MONAI-Physio in Slicer...**. Setup uses Slicer's Python package
    manager and asks for confirmation before installing. Restart Slicer if
    packages were installed or changed. The modules need exactly MONAI-Physio
-   **2026.11.3**; with another version installed, Apply asks you to run
-   setup, which installs 2026.11.3.
+   **2026.12.0**; with another version installed, Apply asks you to run
+   setup, which installs 2026.12.0.
 3. Work runs in Slicer's bundled `PythonSlicer`, using the same installed
    Python packages as Slicer while keeping the UI responsive.
 
@@ -265,8 +265,12 @@ segmenting the heart of the selected chest CT the way
 does: it fits the Duke heart PCA shape model (the heart wall, without the
 chamber cavities and great vessels) and predicts one heartbeat with the
 pretrained Duke heart-motion MeshGraphNet. The 4D-CT is warped with the heart's
-motion confined to its surroundings (sliding at the pericardium, fading out
-within a few millimeters).
+motion confined to its surroundings: outside the heart only the motion along
+its surface normal is kept, the sliding stops within a slip layer of 2 mm (at
+least two voxels; the pericardium), and the push fades to zero on one boundary
+shared by every frame: the farthest that fading over twice the heart's normal
+motion reaches in any frame, as in tutorial 13. The lungs' motion in the
+respiratory simulation is confined the same way.
 
 **Heart segmenter** (in the **Cardiac motion** section, with **Frames per
 heartbeat** and **Beats per minute**) chooses how the heart is segmented. Every choice but
@@ -318,11 +322,16 @@ module follows MONAI-Physio's
 and animates one ungated chest CT with both rhythms at once, with no 4D
 acquisition. It segments and fits the heart (with the **Heart segmenter** above)
 and then the lungs, each in its own process as in the single simulations, then
-predicts both rhythms with their pretrained networks and composes them: each
-network's displacements are spread into a continuous field that slides at the
-pleura and pericardium, the heart's field is applied first, the lungs' on top,
-and every frame interpolates between the breath phases and heartbeat stages
-around it. The heart beats independently of the breath.
+predicts both rhythms with their pretrained networks and composes them, the
+heartbeat first and the breath on top, and every frame interpolates between
+the breath phases and heartbeat stages around it. Each organ's fitted surface
+follows its own network's exact per-vertex surface. The other organ pushes it
+through a restricted field: that network's displacements spread into a
+continuous field that, outside the other organ, keeps the motion along its
+surface normal and, inside the 2 mm slip layer at the pleura or pericardium,
+some of its tangential sliding. The CT is warped by the restricted fields of
+both rhythms, so it follows the surfaces across their boundaries but not along
+them. The heart beats independently of the breath.
 
 - **Respirations per minute** and **Beats per minute** set the two rates. The
   sequence covers one breath and a whole number of heartbeats, so that it loops
@@ -417,9 +426,9 @@ cmake --build build --target package
 ## Versions and releases
 
 Releases use MONAI-Physio's calendar versions, and each is tied to one
-MONAI-Physio release: release `2026.11.3` requires exactly MONAI-Physio
-2026.11.3, because MONAI-Physio's API can change between releases. Each
-release is tagged with its bare version (`2026.11.3`). The Slicer catalog builds `main` for Slicer Preview, and the
+MONAI-Physio release: release `2026.12.0` requires exactly MONAI-Physio
+2026.12.0, because MONAI-Physio's API can change between releases. Each
+release is tagged with its bare version (`2026.12.0`). The Slicer catalog builds `main` for Slicer Preview, and the
 `5.12` and `5.10` branches for those Slicer Stable releases. See
 [Submit to Slicer's Extensions Catalog](docs/SLICER_SUBMISSION.md) for the
 release steps and catalog entries, and

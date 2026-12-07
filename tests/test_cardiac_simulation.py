@@ -8,6 +8,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import motion_network_stub as stub
+
 ROOT = Path(__file__).resolve().parents[1]
 LIB = ROOT / "MONAIPhysioExportUSD/MONAIPhysioLib"
 # The worker imports its shared helpers from the respiratory worker beside it.
@@ -221,6 +223,201 @@ class CardiacSimulationWorkerTests(unittest.TestCase):
         edge[0, 0, 0] = 1
         (cropped,) = shared.crop_to_mask([image], edge > 0, 4.0)
         self.assertEqual(tuple(cropped.GetLargestPossibleRegion().GetSize()), (5, 5, 3))
+
+
+@unittest.skipUnless(stub.HAS_RUNTIME, "needs MONAI-Physio, OpenUSD and PyVista")
+class CardiacFitTests(unittest.TestCase):
+    """The fit phase on a synthetic chest, with a stand-in segmenter.
+
+    MONAI-Physio's surface and shape-model fit workflows are replaced by mocks
+    autospecced from the installed MONAI-Physio, so a method or keyword it
+    does not have fails here. The label mapping, cropping, resampling and
+    mask writing are the worker's own and run for real.
+    """
+
+    def test_fit_phase_drives_the_surface_and_fit_workflows(self) -> None:
+        import contextlib
+        import io
+        import json
+        import logging
+
+        import itk
+        import monai_physio
+        import numpy as np
+        import pyvista as pv
+        from monai_physio import SegmentHeartSimplewareTrimmedBranches
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        vtp = root / "vtp"
+        image_file = root / "ct.mha"
+        itk.imwrite(stub.ct_image(), str(image_file))
+        mean_surface, pca_model = stub.write_shape_model(
+            root / worker.WEIGHTS_SUBFOLDER
+        )
+
+        # TotalSegmentator ids: the heart (51) around the left (142) and right
+        # (144) ventricles, myocardium (140) at its top, and the aorta (52).
+        x, _, z = stub.voxel_centres()
+        heart = itk.array_from_image(stub.sphere_mask()) > 0
+        ventricles = itk.array_from_image(stub.sphere_mask(15.0)) > 0
+        labels = np.where(heart, 51, 0).astype(np.uint8)
+        labels[ventricles] = 142
+        labels[ventricles & (x > stub.CENTRE[0])] = 144
+        labels[heart & ~ventricles & (z > stub.CENTRE[2] + 20.0)] = 140
+        labels[0, 0, 0] = 52
+        segmentation = stub.on_grid(labels)
+
+        class Segmenter:
+            def segment(self, image):
+                return {"labelmap": segmentation}
+
+        heart_surface = pv.Sphere(radius=stub.RADIUS, center=stub.CENTRE)
+        fitted = pv.Sphere(radius=stub.RADIUS - 1.0, center=stub.CENTRE)
+        with (
+            patch.object(worker, "heart_segmenter", return_value=Segmenter()) as choose,
+            patch.object(monai_physio, "DownloadData", autospec=True) as download,
+            patch.object(
+                monai_physio, "WorkflowConvertImageToVTK", autospec=True
+            ) as surfaces,
+            patch.object(
+                monai_physio, "WorkflowFitStatisticalModelToPatient", autospec=True
+            ) as fit,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            surfaces.return_value.process.return_value = {
+                "surfaces": {worker.WHOLE_HEART_NAME: heart_surface}
+            }
+            fit.return_value.process.return_value = {"fitted_reference_mesh": fitted}
+            fit.return_value.pca_coefficients = np.array([0.5, -0.25])
+            result = worker.run(image_file, "Chest", root, vtp, phase="fit")
+
+        self.assertEqual(result, {})
+        choose.assert_called_once_with("totalsegmentator-academic", None, logging.INFO)
+        download.download_physicsnemo_mgn_duke_heart_motion_data.assert_not_called()
+
+        # The heart wall (Simpleware ids 5 and 6), without the chambers and
+        # vessels, is contoured from the remapped labels.
+        self.assertIsInstance(
+            surfaces.call_args.args[0], SegmentHeartSimplewareTrimmedBranches
+        )
+        surface_workflow = surfaces.return_value
+        surface_workflow.set_isotropic_spacing_mm.assert_called_once_with(
+            worker.SURFACE_SPACING_MM
+        )
+        surface_workflow.set_smoothing_iterations.assert_called_once_with(
+            worker.SURFACE_SMOOTHING_ITERATIONS
+        )
+        contoured = surface_workflow.process.call_args.kwargs
+        self.assertEqual(contoured["groups"], {worker.WHOLE_HEART_NAME: [5, 6]})
+        heart_labelmap = contoured["labelmap_image"]
+        heart_labels = itk.array_from_image(heart_labelmap)
+        self.assertEqual(sorted(np.unique(heart_labels).tolist()), [0, 1, 2, 5, 6])
+        stub.assert_same_grid(self, heart_labelmap, stub.ct_image())
+
+        self.assertEqual(fit.call_args.kwargs["template_model"].n_points,
+                         mean_surface.n_points)
+        self.assertEqual(
+            fit.call_args.kwargs["labelmap_interior_object_ids"],
+            worker.INTERIOR_OBJECT_IDS,
+        )
+        fitter = fit.return_value
+        fitter.set_use_pca_registration.assert_called_once_with(
+            use_pca_registration=True, pca_model=pca_model,
+            number_of_pca_components=worker.NUMBER_OF_PCA_COMPONENTS,
+            use_surface=False,
+        )
+        fitter.set_icp_transform_type.assert_called_once_with("Similarity")
+        fitter.set_mask_dilation_mm.assert_called_once_with(worker.MASK_DILATION_MM)
+        fitter.set_distance_squared_max.assert_called_once_with(
+            worker.DISTANCEMAP_SQUARED_MAX
+        )
+        inputs = fitter.process.call_args.kwargs
+        self.assertIs(inputs["patient_models"][0], heart_surface)
+        self.assertIs(inputs["patient_labelmap"], heart_labelmap)
+        self.assertEqual(
+            tuple(inputs["patient_image"].GetSpacing()), (worker.FIT_SPACING_MM,) * 3
+        )
+
+        self.assertEqual(
+            json.loads((vtp / "Chest_heart.json").read_text()), [0.5, -0.25]
+        )
+        self.assertEqual(
+            pv.read(str(vtp / "Chest_heart_ssm_surface.vtp")).n_points, fitted.n_points
+        )
+        self.assertTrue((vtp / "Chest_heart_surface.vtp").exists())
+        # Every heart label, chambers included, is the warp's organ mask; the
+        # aorta is not.
+        mask = itk.imread(str(vtp / "Chest_heart_mask.mha"))
+        stub.assert_same_grid(self, mask, stub.ct_image())
+        np.testing.assert_array_equal(
+            itk.array_from_image(mask), (heart_labels > 0).astype(np.uint8)
+        )
+        self.assertEqual(itk.array_from_image(mask)[0, 0, 0], 0)
+
+
+@unittest.skipUnless(stub.HAS_RUNTIME, "needs MONAI-Physio, OpenUSD and PyVista")
+class CardiacPredictionTests(unittest.TestCase):
+    """The predict phase on a synthetic chest, with a stand-in network.
+
+    MONAI-Physio's own WorkflowInferMovement and WorkflowConvertVTKToUSD run,
+    so this checks that the worker drives the installed MONAI-Physio's API.
+    """
+
+    def test_ct_warp_and_usd(self) -> None:
+        import contextlib
+        import io
+
+        import itk
+        import numpy as np
+        from pxr import Usd
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        vtp, ct, usd = root / "vtp", root / "ct", root / "usd"
+        image_file = root / "ct.mha"
+        mesh = stub.write_fit(
+            vtp, image_file, "Chest_heart.json", "Chest_heart_ssm_surface.vtp",
+            "Chest_heart_mask.mha",
+        )
+        with (
+            stub.radial_network(mesh),
+            patch.object(worker, "predict_stages", wraps=worker.predict_stages) as run,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            result = worker.run(
+                image_file, "Chest", root, vtp, ct_dir=ct, usd_dir=usd,
+                frames=2, phase="predict",
+            )
+        movement = run.call_args[0][0]
+        self.assertEqual(movement.smoothing_sigma_mm, worker.SMOOTHING_SIGMA_MM)
+        self.assertEqual(movement.normal_fade_ratio, worker.NORMAL_FADE_RATIO)
+        # Tutorial 13's ratio, as for the lungs.
+        self.assertEqual(movement.normal_fade_ratio, 2.0)
+        self.assertEqual(movement.slip_layer_mm, 2.0)
+        self.assertTrue(movement.shared_fade_boundary)
+
+        self.assertEqual(len(result["surfaces"]), 2)
+        self.assertEqual(
+            [Path(f).name for f in result["images"]],
+            ["Chest_s000_ct.mha", "Chest_s050_ct.mha"],
+        )
+        original = itk.array_from_image(stub.ct_image()).astype(float)
+        warped = [itk.imread(f) for f in result["images"]]
+        for image in warped:
+            stub.assert_same_grid(self, image, stub.ct_image())
+        grown = itk.array_from_image(warped[1]).astype(float)
+        self.assertGreater(np.abs(grown - original).max(), 1.0)
+        corner = (slice(0, 3),) * 3
+        np.testing.assert_allclose(grown[corner], original[corner], atol=1.0)
+        self.assertEqual(Path(result["usd"]).name, "Chest_heartbeat.usd")
+        stage = Usd.Stage.Open(result["usd"])
+        # The shape model is one structure, kept whole in each frame.
+        meshes = [p for p in stage.Traverse() if p.GetTypeName() == "Mesh"]
+        self.assertEqual(len(meshes), 1)
+        self.assertEqual(stage.GetEndTimeCode(), 1)
 
 
 if __name__ == "__main__":

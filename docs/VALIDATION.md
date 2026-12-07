@@ -4,9 +4,11 @@ Release **2026.11.1**, validated on 2026-11-05. The cardiac and combined
 simulations, the TotalSegmentator heart segmenter, the module's rename from
 `MONAIPhysioRespiratorySimulation` to `MONAIPhysioSimulation` (with new
 settings keys under `MONAIPhysio/Simulation/`, so earlier settings are not
-carried over), the animated USD being written by default, and the move to MONAI-Physio 2026.11.3 came after that
-validation: see
-[Not yet validated](#not-yet-validated).
+carried over), the animated USD being written by default, and the moves to
+MONAI-Physio 2026.11.3 and then 2026.12.0 came after that validation: see
+[Not yet validated](#not-yet-validated). MONAI-Physio 2026.12.0 has since been
+run interactively in one Slicer release, checked by eye only: see
+[2026.12.0 interactive check](#2026120-interactive-check).
 
 ## Environment
 
@@ -62,6 +64,36 @@ predicted VTP surfaces (`vtkMRMLModelStorageNode::ReadDataInternal`) and a
 subject-hierarchy message when the validation script cleared the scene; no
 error dialogs were shown.
 
+## 2026.12.0 interactive check
+
+On 2026-12-07 a maintainer ran the modules from this repository's working
+tree (MONAI-Physio 2026.12.0 adoption, uncommitted) in Slicer 5.13.0 Preview
+of 2026-11-03 (r35457), on the machine in [Environment](#environment), loading
+them with `--additional-module-paths`, inspected the respiratory and cardiac
+outputs in Slicer (volume rendering, Data and Models) and judged them good,
+then ran the combined simulation. Of the
+[checks for the 2026.12.0 host run](#checks-for-the-2026120-host-run), only
+mesh folding was measured afterwards, from the output files; neither
+`tools/slicer_validation.py` nor the self-tests were run. Times below come
+from Slicer's log, the output files' timestamps and, for the combined run, the
+worker process's start and exit. The single runs' starts are not logged, so
+their totals are upper bounds that include time spent in the interface.
+
+| Step | Result |
+| --- | --- |
+| Setup on an existing installation holding MONAI-Physio 2026.11.3 (torch 2.14.1+cu132, warp-lang 1.20.0 and monai 1.6.2 kept) | The modules asked for setup; it replaced only monai-physio, with 2026.12.0, 13 s after confirmation. Slicer was not restarted before the simulations, which run in child processes |
+| Cardiac simulation of the sample chest CT (Chest-CT, 512x512x170 at 0.81x0.81x2 mm), 10 stages, no 4D-CT | Heart surface segmented and the shape model fitted by 10:47; the 10 stage surfaces written from 10:52 to 10:57 (about 30 s each) with the animated USD (5.3 MB). Finished within 15 minutes of setup |
+| Respiratory simulation of the same CT, 10 stages, with 4D-CT | Lung surface by 11:04 and fit by 11:06; the shared fade boundary and the 10 stages, each with its warped CT (41 MB), from 11:06 to 11:16 (stages about 27 s each); the animated USD (52 MB) at 11:17. Finished within 20 minutes of the cardiac run |
+| Combined simulation of the same CT, 40 frames (8 per second, 5 heartbeats per breath), with 4D-CT, default heart segmenter (TotalSegmentator `heartchambers_highres`) | Started 11:38:11, worker exited 11:51:23: 13.2 minutes. Heart segmented by 11:42 and fitted by 11:43; lungs segmented by 11:44 and fitted by 11:46; both rhythms predicted, with their shared fade boundaries, by 11:49:38; the 40 frames (lung and heart VTP, warped CT) in 77 s, about 2 s each; the animated USD (109 MB) at 11:51:20. Outputs about 2.2 GB, 1.66 GB of it the 40 warped CTs. Not yet inspected when this was written |
+| Combined run, memory | Sampled every 2 s from 11:40:43, so the first 2.5 minutes (the start of the heart segmentation) were missed: GPU memory in use peaked at 16.3 GB, during the lung fit, against 2.8 GB after the run (about 13.5 GB for the run); the Python worker processes' working sets peaked at 9.3 GB together |
+| Mesh folding, all three runs | Triangles whose normal turned against the fitted mesh's: at most 245 of the lungs' 399,980 (0.06%) and 85 of the heart's 40,024 (0.2%) in any stage of the single runs, and 382 (0.1%) and 82 (0.2%) in any frame of the combined run, already 349 and 82 at frame 0. The single runs show the networks' own surfaces, so most of this likely comes from the networks' predictions, not from the combination. The combined run re-fitted both organs and overwrote the single runs' fitted meshes (the files differ slightly), so the single runs were compared against the combined run's fit |
+| Lung-heart contact, combined run | Not measured: both fitted meshes are open (the lungs have 7,611 open or non-manifold edges, the heart 38), so which side of the other surface a vertex lies on is not defined; measured that way, the fitted meshes would already overlap by over 100 mm |
+| Slicer's log | No errors besides the expected version message before setup (logged at error level). Warnings only from reading the predicted VTP surfaces (no coordinate system in the file) and from volume rendering (texture size above this OpenGL's limit) |
+
+GPU and system memory were not sampled for the two single runs. The largest
+vertex displacement from the fitted mesh in any combined frame was 10.9 mm
+(lungs) and 15.1 mm (heart).
+
 ## How to rerun
 
 [`tools/slicer_validation.py`](../tools/slicer_validation.py) drives both
@@ -97,18 +129,143 @@ and does not install MONAI-Physio.
 - The cardiac and the combined respiratory and cardiac simulations, in Slicer
   or elsewhere on real data, with any heart segmenter, including the default
   TotalSegmentator `heartchambers_highres` (academic license) heart
-  segmenter. Checked so far outside Slicer: `python -m pytest
-  tests`, which covers the workers' arguments, label mappings, the frame grid
-  of the combined simulation, and the combined surfaces, CT and USD on a
-  synthetic chest with constant displacement fields standing in for the
-  pretrained networks. The module's widget was only exercised against stub Qt
-  and Slicer modules. [`tools/slicer_validation.py`](../tools/slicer_validation.py)
-  runs only the respiratory simulation.
-- Setup, export and the simulations with MONAI-Physio 2026.11.3, the version
-  the modules now require exactly, in Slicer. It fades motion outside each organ in
-  proportion to the organ's surface displacement instead of over a fixed
-  distance, and no longer installs torch-scatter (setup installs it).
-- The memory, GPU memory, time and disk use of the combined simulation.
+  segmenter. The cardiac simulation has been run once in Slicer, on the
+  sample chest CT and checked by eye
+  ([2026.12.0 interactive check](#2026120-interactive-check)). Checked
+  otherwise only outside Slicer, on 2026-12-06: from the
+  repository root, `python -m pytest tests -q -p no:cacheprovider` with an
+  ordinary Python 3.11.9 (not Slicer's) holding MONAI-Physio 2026.12.0
+  (installed editable from its release commit), warp-lang 1.20.0, ITK 5.4.7,
+  PyVista 0.49.0 and usd-core 26.8: 85 tests and 10 subtests passed. These
+  cover the workers' arguments, label mappings and the frame grid of the
+  combined simulation, and run each phase of the workers on a synthetic chest
+  with a non-zero origin and a direction that flips x and y:
+  - the fit phase of the respiratory and cardiac workers (the combined worker
+    runs those two in child processes and has no fit of its own), with a
+    stand-in segmenter and MONAI-Physio's surface and shape-model fit
+    workflows replaced by mocks autospecced from the installed MONAI-Physio,
+    so a method or keyword it lacks fails the test (renaming
+    `set_distance_squared_max` back to its 2026.11 name does); the
+    registration itself is not run;
+  - the predict phase of both single workers with MONAI-Physio's own motion,
+    exterior restriction, shared fade boundary, CT warp and USD workflows,
+    and the combined worker's `stage_transforms`, with a sphere that grows
+    (and, in one test, slides around an axis) standing in for the networks;
+  - the combined surfaces, CT and USD, with linear motions that do not
+    commute standing in for `stage_transforms`, the CT checked at every mesh
+    vertex against the composed inverse motion on a steep intensity ramp;
+  - the combined worker's `run()` with MONAI-Physio's own smoothing,
+    restriction and shared fade boundary, and analytic networks of clinical
+    size on touching lung and heart spheres: each organ's mesh against its
+    network's exact surface, and the error of the lungs' first-order
+    composition (below).
+
+  Each of these swaps fails the combined tests (checked on scratch copies):
+  the order of the heart's or the lungs' composition, the order of the CT's
+  inverse fields, forward fields for the CT, the heart's inverse field
+  pushing the lungs, an organ's own motion taken from a restricted field,
+  the two organs' masks, and smoothing the own surface again.
+
+  The module's widget was only exercised against stub Qt and Slicer modules.
+  [`tools/slicer_validation.py`](../tools/slicer_validation.py) runs only the
+  respiratory simulation.
+- MONAI-Physio 2026.12.0, the version the modules now require exactly, has
+  been run in Slicer only in the
+  [2026.12.0 interactive check](#2026120-interactive-check): setup as an
+  upgrade from 2026.11.3, and the respiratory and cardiac simulations of the
+  sample chest CT, on 5.13.0 Preview, checked by eye. Not yet: setup on a
+  fresh Slicer, 5.10 and 5.12, the self-tests, USD export, a CT with a real
+  breath hold, and the measured checks below (2026.11.3, the version before
+  it, was never validated in Slicer). Since 2026.11.3,
+  MONAI-Physio no longer installs torch-scatter (setup installs it). Its
+  `warp-lang>=1.20.0` floor is new in 2026.12.0 (2026.11.3 needed 1.17 or
+  newer); setup above installed 1.19.0. Outside each organ the 4D-CT warp
+  keeps only the motion along the surface normal, stops the sliding within a
+  2 mm slip layer (at least two voxels), and fades the normal push to zero on
+  one boundary shared by every stage: the farthest that fading over twice the
+  organ's normal displacement reaches (tutorial 13's ratio, for the lungs and
+  the heart alike). Checks for this host run are listed in
+  [Checks for the 2026.12.0 host run](#checks-for-the-2026120-host-run).
+- The slip layer is thicker than 2 mm wherever the deformation grid is
+  coarse, since it is at least two voxels along the surface normal. The
+  single simulations warp on the CT's own grid: on the sample chest CT
+  (0.81x0.81x2 mm) the layer is 2 mm in plane and 4 mm across slices. The
+  combined simulation warps on a grid of 0.3 times as many voxels per axis
+  (`DEFORMATION_FIELD_SCALE`, to bound memory): on the same CT, voxels of
+  about 2.7x2.7x6.7 mm, so a layer of about 5.4 mm in plane and 13 mm across
+  slices, over which tissue outside the organ is partly dragged along with
+  its sliding.
+- Known risk, folding at a sliding organ: the restriction drops the
+  tangential motion across the 2 mm slip layer, so where an organ slides more
+  than about 3-5 mm along its surface (the lung bases against the diaphragm
+  and chest wall at deep inspiration, for example) the field can fold inside
+  that layer (see MONAI-Physio's
+  `ProcessTransforms.restrict_deformation_field_to_normal_falloff_outside_mask`,
+  which logs the number of folded voxels). The fade ratio does not prevent
+  this: its bound, at least a quarter of each tissue layer kept, holds only
+  for a pure normal push.
+- Cost of the shared fade boundary: building it predicts and restricts every
+  stage once more. A reviewer's synthetic probe, CPU only, on a 512x512x500
+  grid of 0.7x0.7x1 mm with an Intel Core Ultra 9 285K, found it adds about
+  85 s per stage (about 14-15 minutes per 10 stages) with a peak working set
+  of about 34 GB. This is synthetic: it was not measured on real data, on a
+  GPU or in Slicer.
+- The combined simulation animates the fitted lung and heart meshes, where
+  tutorial 13 moves surfaces contoured from the labelmap through the smoothed
+  fields. Each mesh follows its own network's exact per-vertex surface for its
+  own rhythm, and the other rhythm only through that rhythm's restricted
+  field, in tutorial 13's order (heart, then lungs). At breath phase p and
+  heartbeat stage s the heart is R_p(x + u_C,s(x)): the exact heart surface
+  moved by the breath's restricted forward field. The lungs are
+  C_s(x) + u_R,p(x): the fitted lung points pushed by the heart's restricted
+  forward field, plus the breathing network's exact displacement at the
+  reference vertex. That is the first-order approximation of R_p(C_s(x)),
+  since the network predicts only at its own vertices; it leaves out
+  u_R,p(C_s(x)) - u_R,p(x), at most the breath's displacement gradient times
+  the heart's push. `ChestMotionTests` measures it with MONAI-Physio's own
+  smoothing and restriction on touching spheres: lungs 100 mm across
+  breathing 15-16 mm with a gradient of up to 0.17, and a heart contracting
+  and expanding by 4 mm that pushes the lungs by up to 3.4 mm. The error was
+  0.30 mm at most and 0.27 mm at the 95th percentile of the lung vertices the
+  heart pushes, within its bound of 0.58 mm (0.17 x 3.4 mm). Covered only by
+  the synthetic tests above. Known limitations, measured only on synthetic
+  spheres (a probe outside the repository, on the geometry and motions of
+  `ChestMotionTests` with the 4D-CT written):
+  - The meshes and the warped CT disagree along the organs' boundaries. The
+    CT follows the smoothed, restricted inverse fields, which drop most of
+    the sliding near the boundary; the meshes follow their networks exactly.
+    The reviewer's probe of the previous model (each mesh through its own
+    smoothed field, unrestricted) measured, as the 95th percentile of the
+    distance from each mesh vertex to where the warped CT shows it, 6.7 mm
+    (lungs) and 2.9 mm (heart). On the synthetic chest the exact surfaces
+    raise it from 8.3 to 8.6 mm for the lungs at peak breath (8.4 mm of it
+    tangential) and from 1.5 to 2.3 mm for the heart at peak contraction; its
+    part along the normal rises from 1.6 to 2.0 mm and from 0.8 to 1.5 mm.
+    The mesh still meets the warped CT's organ boundary: 1.8 mm (lungs) at
+    the 95th percentile. What disagrees is which tissue lies under each
+    vertex, so features at the pleura (a subpleural nodule, a vessel at the
+    surface) do not stay under the nearest vertex; features deeper in the
+    organ follow it. In the same probe, keeping the full motion (sliding
+    included) for one voxel past the mask before the slip layer began,
+    which MONAI-Physio does not offer, lowered the lungs' 8.6 mm to 5.0 mm;
+    on a 1 mm field grid with a 1 mm band, to 4.2 mm, against 7.3 mm with
+    no band. That band also drags the other organ's edge where the two
+    touch (the heart's largest sliding gap at peak breath rose from 1.6 to
+    2.4-2.8 mm) and leaves the contact overlap below unchanged (0.93 mm).
+    Most of the rest is likely the smoothing of the field that warps the CT
+    (sigma 15 mm for the lungs); that was not isolated.
+  - Where the fitted meshes touch, one can pass into the other, since the
+    pushed organ follows the smoothed field, which keeps only part of the
+    pushing organ's exact normal motion. On the synthetic chest, a heart
+    expanding by 4 mm at mid-breath put 24 heart vertices up to 1.0 mm inside
+    the lungs, and 14 lung vertices up to 1.0 mm inside the heart (0.1 mm
+    before this change). No triangle of either mesh flipped. This overlap
+    was accepted for the 2026.12.0 adoption on 2026-12-07, in favor of each
+    organ keeping its network's exact surface.
+- The memory, GPU memory, time and disk use of the combined simulation
+  beyond the one run on the sample chest CT in the
+  [2026.12.0 interactive check](#2026120-interactive-check), including on
+  larger CTs and smaller GPUs.
 - End-to-end workflows on macOS and Linux.
 - GPUs other than the one above, including GPUs with less than 16 GB.
 - Visual comparison of exported USD appearance in Omniverse applications.
@@ -116,3 +273,27 @@ and does not install MONAI-Physio.
   with mocked transport only).
 - The package built by the extension factory, installed from the Extensions
   Manager.
+
+## Checks for the 2026.12.0 host run
+
+Proposed for the first run of each simulation with MONAI-Physio 2026.12.0 in
+Slicer, on the sample chest CT and on at least one CT with a real breath hold.
+**The thresholds are proposals and have not been accepted.** "HEAD" is the
+same run at this repository's commit before the move to 2026.12.0 (`fceb186`,
+MONAI-Physio 2026.11.3).
+"The mask" is the organ mask the warp restricts outside (`<name>_lung_mask.mha`
+or `<name>_heart_mask.mha`); "the shell" is the 0-5 mm shell outside it.
+
+| Check | Data | Metric | Proposed threshold |
+| --- | --- | --- | --- |
+| Folds | Each stage's 4D-CT field (lungs and heart) | Share of the shell's voxels with a Jacobian determinant <= 0, and their depth past the mask; the costophrenic recess and the mediastinal pleura inspected at peak inspiration | < 0.1% of the shell; none deeper than the 2 mm slip layer |
+| Compression | Each stage's 4D-CT field | 1st percentile of the Jacobian determinant outside the mask; the liver's Jacobian against HEAD | >= 0.25 (lungs), >= 0.5 (heart); liver reported beside HEAD's |
+| Locality | Each warped CT and the input CT | Largest difference beyond the shared fade boundary (the union of every stage's displaced voxels) | <= 1 HU |
+| Inverse correctness | Each stage's warped lobe (or heart) mask and that stage's predicted VTP, rasterized on the CT grid | Dice; 95th-percentile surface distance | Dice >= 0.95; <= 1.5 mm |
+| Combined against single | Combined and single-organ runs of the same CT | Per vertex, the combined frame's displacement from the fitted mesh minus the single worker's at the same breath phase (lungs) or heartbeat stage (heart): with exact own surfaces, only the other organ's push | <= 0.01 mm where the other organ's restricted field is zero (beyond its shared fade boundary); elsewhere no more than the other organ's largest predicted displacement at that stage |
+| Mesh against warped CT | Each combined frame's lung and heart VTP, and each organ mask warped through that frame's composite inverse field | 95th-percentile distance of the mesh's vertices to the warped mask's boundary | <= 1.5 mm and no worse than HEAD's. On the synthetic spheres, at 1 mm voxels, the change raised it from 1.4 to 1.8 mm (lungs) and from 1.2 to 1.7 mm (heart), of which about 0.9 mm is there with no motion; it may not hold |
+| Lung-heart contact | Each combined frame's lung and heart VTP | Heart vertices inside the lung surface and lung vertices inside the heart surface: count and deepest. The fitted meshes are open, so this needs a method that does not rely on a closed surface, such as the warped masks | Reported beside HEAD's; deepest <= 1.5 mm (about 1 mm is expected: 1.04 mm on the synthetic spheres) |
+| Mesh folding | Each combined frame's lung and heart VTP, and each single run's stage VTP | Triangles whose normal turned against the fitted mesh's | No more than the single runs' against their own fit (on the sample CT the networks' own surfaces turned about 0.06% of the lungs' and 0.2% of the heart's triangles) |
+| Visual check | The combined 4D-CT with the lung and heart surfaces, at peak inspiration | The lung base, the costophrenic recess and the mediastinal pleura: the surfaces against the warped CT, and against each other | No gap, overlap or fold beyond the 2 mm slip layer; screenshots recorded |
+| Cost | Every simulation, with and without the 4D-CT | Wall time per phase (fit, shared boundary, stages, USD) and peak system and GPU memory, against HEAD | Reported; no threshold yet |
+| Geometry | Every warped CT | Spacing, origin and direction against the input CT | Exactly equal |

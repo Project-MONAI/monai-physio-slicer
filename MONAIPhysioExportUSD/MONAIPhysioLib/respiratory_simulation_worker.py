@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Simulate respiratory lung motion for one chest CT, for Slicer.
 
-Follows MONAI-Physio 2026.11's
+Follows MONAI-Physio 2026.12's
 ``tutorials/tutorial_00_infer_respiratory_motion_tcia_lung_3d_ct.ipynb`` on a
 CT the user selected in Slicer: segment the lung lobes with NV-Segment-CTMR, fit the PCA shape model, predict
 a respiratory cycle (10 stages by default) with the pretrained MeshGraphNet, and optionally warp
@@ -64,6 +64,20 @@ MASK_DILATION_MM = 20.0
 DISTANCEMAP_SQUARED_MAX = (1.25 * 20.0) ** 2
 NUMBER_OF_PCA_COMPONENTS = 6
 SMOOTHING_SIGMA_MM = 10.0
+# When the CT is warped, MONAI-Physio keeps only the motion along the lungs'
+# surface normal outside them: the tangential sliding fades out across a slip
+# layer (the pleura; its default slip_layer_mm, 2 mm but at least two voxels,
+# as in tutorials 0 and 13), and the normal push then fades to zero on one
+# boundary shared by every stage (predict_stages). NORMAL_FADE_RATIO only sets
+# how far that boundary reaches: the farthest any stage's push gets when faded
+# over this ratio times its own normal displacement. 2 is MONAI-Physio's
+# default, as in tutorials 0 and 13. A pure normal push faded over twice its
+# size keeps at least a quarter of each tissue layer it compresses (smallest
+# Jacobian about 1 - 1.5 / ratio); that bound says nothing about sliding.
+# Tangential sliding larger than about 3-5 mm can fold the field inside the
+# slip layer (MONAI-Physio's
+# ProcessTransforms.restrict_deformation_field_to_normal_falloff_outside_mask).
+NORMAL_FADE_RATIO = 2.0
 # Margin kept around the lungs when cropping the CT for the shape-model fit,
 # beyond the 25 mm at which its distance maps saturate, and the isotropic
 # pitch the fit registers on (see fit_grid_image).
@@ -259,34 +273,33 @@ def release_memory() -> None:
 
 
 def predict_stages(
-    infer_movement: Any,
-    stages: list[float],
+    movement: Any,
     phases: PhaseProgress,
     start: float,
     end: float,
     **arguments: Any,
-) -> dict[str, list[Any]]:
-    """Run WorkflowInferMovement.process_time_series one stage at a time.
+) -> dict[str, Any]:
+    """Run WorkflowInferMovement.process_time_series over every stage.
 
-    process_time_series keeps every stage's full-resolution displacement
-    field (about 1 GB per stage for a 512x512 chest CT) in its result until
-    it returns, which a long series cannot afford. One stage per call frees
-    each field before the next is built; the outputs are the same.
+    ``movement`` is a configured WorkflowInferMovement and ``arguments`` are
+    process_time_series's. Only the files it writes and the stage meshes are
+    kept: each stage's full-resolution displacement field (three float64
+    components per voxel, about 3.1 GB for a 512x512x500 chest CT) is
+    released before the next is built.
+
+    When the CT is warped outside an organ mask, every stage's exterior
+    motion fades to zero on one boundary shared by all the stages, the
+    farthest any of them reaches, rather than on one that moves with each
+    stage's own displacement. MONAI-Physio builds that boundary first, which
+    predicts and restricts every stage once more (about 40% of the run).
     """
-    import gc
-
-    combined: dict[str, list[Any]] = {
-        "predicted_surfaces": [], "warped_images": [], "stage_meshes": [],
-    }
-    share = (end - start) / len(stages)
-    for index, stage in enumerate(stages):
-        phases.phase(start + index * share, start + (index + 1) * share)
-        result = infer_movement.process_time_series(stages=[stage], **arguments)
-        for key in combined:
-            combined[key].extend(result[key])
-        del result
-        gc.collect()
-    return combined
+    movement.set_return_transforms(False)
+    movement.set_shared_fade_boundary(
+        arguments.get("exterior_mask") is not None
+        and arguments.get("reference_image") is not None
+    )
+    phases.phase(start, end)
+    return movement.process_time_series(**arguments)
 
 
 def stale_lung_model_warning(
@@ -399,7 +412,7 @@ def run(
         progress(1, "Loading the CT and pretrained network")
         if not (model_dir / "mgn_stage_model.pt").exists():
             progress(2, f"Downloading the pretrained network into {weights_dir}")
-            DownloadData.DownloadPhysicsNeMoMGNLungMotionData(weights_dir)
+            DownloadData.download_physicsnemo_mgn_lung_motion_data(weights_dir)
         pca_model_file = model_dir / "pca_model.json"
         pca_mean_file = model_dir / "pca_mean_surface.vtp"
         for required in (model_dir / "mgn_stage_model.pt", pca_model_file, pca_mean_file):
@@ -416,17 +429,18 @@ def run(
         progress(5, "Segmenting the lung lobes")
         phases.phase(5, 20)
         lung_surface_file = vtp_dir / f"{name}_lung_surface.vtp"
-        segmentation_result = WorkflowConvertImageToVTK(
+        surface_workflow = WorkflowConvertImageToVTK(
             segmentation_method=segmentation_method, log_level=log_level
-        ).process(
-            input_image=patient_image,
-            anatomy_groups=[ANATOMY_GROUP],
-            surface_reduction_rate=SURFACE_REDUCTION_RATE,
-            extract_label_surfaces=True,
-            extract_group_surfaces=False,
+        )
+        surface_workflow.set_surface_reduction_rate(SURFACE_REDUCTION_RATE)
+        surface_workflow.set_extract_label_surfaces(True)
+        surface_workflow.set_extract_group_surfaces(False)
+        segmentation_result = surface_workflow.process(
+            input_image=patient_image, anatomy_groups=[ANATOMY_GROUP]
         )
         lobes = lobe_labels(segmentation_method.taxonomy)
-        del segmentation_method
+        # The workflow holds the segmenter too; both go before the fit.
+        del surface_workflow, segmentation_method
         release_memory()
         lobe_surfaces = {
             label_name: surface
@@ -455,11 +469,7 @@ def run(
             FIT_MARGIN_MM, FIT_SPACING_MM,
         )
         fit_workflow = WorkflowFitStatisticalModelToPatient(
-            template_model=pca_mean_surface,
-            patient_models=[lung_surface],
-            patient_image=fit_image,
-            patient_labelmap=lung_only_mask,
-            log_level=log_level,
+            template_model=pca_mean_surface, log_level=log_level
         )
         fit_workflow.set_use_pca_registration(
             use_pca_registration=True,
@@ -469,8 +479,12 @@ def run(
         )
         fit_workflow.set_icp_transform_type(ICP_TRANSFORM_TYPE)
         fit_workflow.set_mask_dilation_mm(MASK_DILATION_MM)
-        fit_workflow.set_distancemap_squared_max(DISTANCEMAP_SQUARED_MAX)
-        fit_result = fit_workflow.process()
+        fit_workflow.set_distance_squared_max(DISTANCEMAP_SQUARED_MAX)
+        fit_result = fit_workflow.process(
+            patient_models=[lung_surface],
+            patient_image=fit_image,
+            patient_labelmap=lung_only_mask,
+        )
         pca_coefficients = fit_workflow.pca_coefficients
         assert pca_coefficients is not None
         with pca_coefficients_file.open(mode="w", encoding="utf-8") as f:
@@ -496,19 +510,23 @@ def run(
         60, f"Predicting {frames} respiratory stages"
         + (" and warping the CT" if ct_dir else "")
     )
-    infer_workflow = WorkflowInferPhysicsNeMo(
-        model_directory=model_dir, epoch=None, log_level=log_level
+    movement = WorkflowInferMovement(
+        WorkflowInferPhysicsNeMo(
+            model_directory=model_dir, epoch=None, log_level=log_level
+        ),
+        log_level=log_level,
     )
+    movement.set_warp_interpolation("linear")
+    movement.set_warp_background_value(-1000.0)
+    movement.set_smoothing_sigma_mm(SMOOTHING_SIGMA_MM)
+    movement.set_normal_fade_ratio(NORMAL_FADE_RATIO)
     infer_result = predict_stages(
-        WorkflowInferMovement(infer_workflow, log_level=log_level),
-        stages, phases, 60, predict_end,
+        movement, phases, 60, predict_end,
         shape_parameters=pca_coefficients_file,
+        stages=stages,
         output_directory=vtp_dir,
         fitted_reference_mesh=fitted_reference_mesh_file,
         reference_image=patient_image if ct_dir else None,
-        warp_interpolation="linear",
-        warp_background_value=-1000.0,
-        smoothing_sigma_mm=SMOOTHING_SIGMA_MM,
         exterior_mask=lung_only_mask if ct_dir else None,
     )
     images = []
@@ -522,19 +540,20 @@ def run(
     if usd_dir is not None:
         progress(predict_end, f"Writing the USD with {usd_colors} colors")
         phases.phase(predict_end, 99)
-        usd_workflow = WorkflowConvertVTKToUSD(
-            input_meshes=infer_result["stage_meshes"],
-            # A file name; its stem also names the root prim /World/<stem>.
-            usd_project_name=usd_name or f"{name}_respiration.usd",
-            output_directory=usd_dir,
-            appearance="anatomy" if usd_colors == "anatomy" else "solid",
-            anatomy_type="lung" if usd_colors == "anatomy" else None,
-            solid_color=tuple(slicer_color),
-            separate_by_connectivity=True,
-            frames_per_second=fps,
-            log_level=log_level,
+        usd_workflow = WorkflowConvertVTKToUSD(log_level=log_level)
+        usd_workflow.set_appearance("anatomy" if usd_colors == "anatomy" else "solid")
+        usd_workflow.set_anatomy_type("lung" if usd_colors == "anatomy" else None)
+        usd_workflow.set_solid_color(tuple(slicer_color))
+        usd_workflow.set_separate_by_connectivity(True)
+        usd_workflow.set_frames_per_second(fps)
+        usd_file = str(
+            usd_workflow.process(
+                input_meshes=infer_result["stage_meshes"],
+                # A file name; its stem also names the root prim /World/<stem>.
+                usd_project_name=usd_name or f"{name}_respiration.usd",
+                output_directory=usd_dir,
+            )["usd_file"]
         )
-        usd_file = str(usd_workflow.process()["usd_file"])
 
     MONAIPhysioBase.set_progress_callback(None)
     result = {
