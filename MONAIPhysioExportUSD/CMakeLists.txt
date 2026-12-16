@@ -11,6 +11,9 @@ set(MODULE_PYTHON_SCRIPTS
   MONAIPhysioLib/respiratory_simulation_worker.py
   MONAIPhysioLib/cardiac_simulation_worker.py
   MONAIPhysioLib/combined_simulation_worker.py
+  MONAIPhysioLib/aorta_flow_worker.py
+  MONAIPhysioLib/aorta_flow_views.py
+  MONAIPhysioLib/segmenters.py
   MONAIPhysioLib/runtime.py
   MONAIPhysioLib/worker_main.py
   )

@@ -236,8 +236,8 @@ def run(
     """Run the simulation and return the result listing written to result.json.
 
     phase "fit" segments the CT and fits the shape model, writing the shape
-    parameters, the fitted mesh and the organ mask to the VTP folder, and
-    stops; "predict" continues from those files; "all" does both. main runs
+    parameters, the fitted mesh, the organ mask, the Simpleware-id heart
+    labelmap and the segmenter's labelmap to the VTP folder, and stops; "predict" continues from those files; "all" does both. main runs
     the fit in a child process: the segmentation and registration leave
     memory allocated that only the end of the process returns.
     """
@@ -368,6 +368,16 @@ def run(
         heart_mask = itk.image_from_array((heart_array > 0).astype(np.uint8))
         heart_mask.CopyInformation(heart_labelmap)
         itk.imwrite(heart_mask, str(mask_file), compression=True)
+        # For the aortic flow worker: the left ventricle (Simpleware id 1),
+        # whose volume gives the aortic inflow, and the segmenter's own labels,
+        # which with TotalSegmentator already hold the aorta and its branches.
+        itk.imwrite(
+            heart_labelmap, str(vtp_dir / f"{name}_heart_labelmap.mha"),
+            compression=True,
+        )
+        itk.imwrite(
+            segmentation, str(vtp_dir / f"{name}_segmentation.mha"), compression=True
+        )
         if phase == "fit":
             MONAIPhysioBase.set_progress_callback(None)
             progress(60, "Shape model fitted")

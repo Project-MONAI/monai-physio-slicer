@@ -267,6 +267,69 @@ and does not install MONAI-Physio.
   [2026.12.0 interactive check](#2026120-interactive-check), including on
   larger CTs and smaller GPUs.
 - End-to-end workflows on macOS and Linux.
+- The aortic flow module (MONAI-Physio Aortic Flow): any CT but the sample
+  chest CT, GPUs with less memory than the one below, the FSI coupling's
+  unconverged steps. Checked so far:
+  - 2026-12-15, Slicer 5.13.0-2026-11-03 (revision 35457), Windows 11, NVIDIA
+    RTX PRO 6000 Blackwell Max-Q (98 GB, driver 596.36), in a copy of an
+    installation without MONAI-Physio, through `tools/slicer_validation.py`
+    (phases `setup`, then `aorta` with the 1D model):
+    - "Set up MONAI-Physio in Slicer..." installed PyTorch 2.14.1+cu132 and
+      MONAI-Physio 2026.12.0 (5 min).
+    - "Set up aortic flow..." installed netgen-mesher, scikit-image and
+      nvidia-cudss-cu13 (21 s). PyTorch, NumPy (2.4.6), VTK (9.6.2) and every
+      other recorded package version were unchanged.
+    - The self-tests of all three modules passed.
+    - The 1D flow of the sample chest CT, with the default segmenters (the
+      licensed TotalSegmentator heart, reused for the aorta), took 10 minutes,
+      with a peak GPU memory of 23.1 GB (7.8 GB before).
+      - All three branches were found.
+      - The left ventricle measured 53.9-82.4 mL over the beat: stroke volume
+        28.5 mL and ejection fraction 35%. Tutorial 19's reference is 72 to
+        40.5 mL (31.5 mL).
+      - Over the beat the left-ventricle curve ends at 75 mL, not at the 82 mL
+        it starts at. The 7 mL step back at the end of the cycle counts as
+        filling, not ejection.
+      - The inflow warp logged folds of the restricted deformation field at up
+        to 10,000 voxels per stage (minimum Jacobian determinant down to -8.9).
+        Whether they reach the left ventricle is not checked.
+      - The simulated root pressure was 112.3/78.3 mmHg for the input 112/78.
+        The peak velocity was 0.54 m/s.
+      - The heart surfaces, the centerline tube and the velocity transform
+        loaded as sequences (33 flow frames).
+    - 3D rigid wall, rerunning only the flow step:
+      - It took 2.1 minutes, with a peak GPU memory of 16.5 GB (10.4 GB
+        before).
+      - The root pressure was 114.5/78.2 mmHg for the input 112/78.
+      - Outlet shares were 0.70 distal, 0.17 BCT, 0.05 LCCA and 0.08 LSA, as
+        the tutorials prescribe.
+      - The peak speed was 0.79 m/s, with no unconverged steps.
+      - The lumen, the streamlines and the velocity loaded as sequences (34
+        frames).
+    - 3D fluid-structure interaction, rerunning only the flow step:
+      - It took 66 minutes, with a peak GPU memory of 59.4 GB (3.5 GB before).
+        That is far beyond the 16 GB the other simulations need.
+      - The root pressure was 110.0/78.6 mmHg (mean 94.6) for the input 112/78.
+      - The peak wall displacement was 0.70 mm, the diameter strain 3.8%, and
+        the peak speed 0.59 m/s.
+      - 3 coupling steps did not converge: they reached the iteration cap,
+        with a largest coupling residual of 0.475.
+      - The sequences loaded as for 3D.
+    - In the slice views, the aorta labels lie on the CT's aorta.
+    - At peak systole (t = 0.45 s), the field moves blood superiorly in the
+      ascending aorta and inferiorly in the descending aorta: about +7 and
+      -11 mm per frame. Slicer's loaded transform gives the same vectors,
+      converted to RAS, at the same points.
+  - 2026-12-14, in the same Slicer before setup, with `--testing`: the
+    self-tests passed, and the widget was built headless.
+  - Outside Slicer, in the ordinary Python described above:
+    `python -m pytest tests -q -p no:cacheprovider` gave 99 tests and 10
+    subtests passed, 14 of them in `tests/test_aorta_flow.py`. Among them is
+    one real 1D flow step on the GPU, on a synthetic arch.
+  - 2026-12-16, same Slicer: Stephen Aylward inspected the 3D rigid-wall
+    result at peak systole by eye. The Transforms-module arrows point
+    superiorly in the ascending aorta and inferiorly in the descending aorta.
+  - Still to check: whether the FSI's unconverged coupling steps matter.
 - GPUs other than the one above, including GPUs with less than 16 GB.
 - Visual comparison of exported USD appearance in Omniverse applications.
 - AutoRun of USD export in an interactive session (covered by the unit tests
