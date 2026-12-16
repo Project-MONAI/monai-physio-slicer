@@ -28,17 +28,17 @@ if _SIBLING.is_dir() and str(_SIBLING) not in sys.path:
     sys.path.append(str(_SIBLING))
 
 from MONAIPhysioLib.helper import MONAIPhysioHelper  # noqa: E402
-from MONAIPhysioLib.runtime import RELEASE_URL, python_slicer  # noqa: E402
-
-# Ungated chest CT, the same volume MONAI-Physio's tutorial 0 downloads.
-CHEST_CT = {
-    "sampleName": "Chest-CT",
-    "uris": f"{RELEASE_URL}/Chest-CT.mha",
-    "fileNames": "Chest-CT.mha",
-    "nodeNames": "Chest-CT",
-    "checksums": "SHA256:e05ba4271997130531ed6e31c817c441e5f06f41c51e6124e60df1a66c99c419",
-    "loadFileType": "VolumeFile",
-}
+from MONAIPhysioLib.runtime import python_slicer  # noqa: E402
+from MONAIPhysioLib.segmenters import (  # noqa: E402
+    CHEST_CT,
+    DEFAULT_HEART_SEGMENTER,
+    HEART_SEGMENTERS,
+    LICENSE_ENVIRONMENT,
+    TOTALSEGMENTATOR_HEART_MODEL,
+    totalsegmentator_heart_model_present,
+    totalsegmentator_home,
+    totalsegmentator_license_set,
+)
 
 
 def register_sample_data() -> None:
@@ -56,10 +56,6 @@ def register_sample_data() -> None:
 
 
 SETTINGS = "MONAIPhysio/Simulation/"
-# Environment variable the cardiac worker reads the TotalSegmentator license from
-# (cardiac_simulation_worker.LICENSE_ENVIRONMENT; the worker imports torch, so
-# it is not imported here).
-LICENSE_ENVIRONMENT = "MONAI_PHYSIO_TOTALSEGMENTATOR_LICENSE"
 DEFAULT_FOLDER = Path.home() / "MONAIPhysioSimulation"
 # Slicer's GenericAnatomyColors lung and heart colors, if the color table is
 # unavailable.
@@ -127,50 +123,6 @@ SIMULATIONS: dict[str, dict[str, Any]] = {
         "max_frames": 200,
     },
 }
-# The first is the default.
-HEART_SEGMENTERS = (
-    (
-        "totalsegmentator-academic",
-        "TotalSegmentator heartchambers_highres (academic license)",
-    ),
-    ("simpleware", "Simpleware Medical ASCardio (trained on)"),
-    ("nvsegment", "NV-Segment-CTMR (approximate)"),
-)
-DEFAULT_HEART_SEGMENTER = HEART_SEGMENTERS[0][0]
-# TotalSegmentator's heartchambers_highres model, as its downloader names it.
-TOTALSEGMENTATOR_HEART_MODEL = "Dataset301_heart_highres"
-
-
-def totalsegmentator_home() -> Path:
-    """TotalSegmentator's folder, as totalsegmentator.config.get_totalseg_dir
-    finds it (not imported here: it imports torch)."""
-    home = os.environ.get("TOTALSEG_HOME_DIR")
-    return Path(home) if home else Path.home() / ".totalsegmentator"
-
-
-def totalsegmentator_license_set() -> bool:
-    """Whether a TotalSegmentator license is already set: in the environment
-    variable the cardiac worker reads, or in TotalSegmentator's configuration,
-    where 'totalseg_set_license' and earlier licensed runs store it. Its
-    validity is checked by TotalSegmentator when the worker runs."""
-    if os.environ.get(LICENSE_ENVIRONMENT, "").strip():
-        return True
-    try:
-        config = json.loads(
-            (totalsegmentator_home() / "config.json").read_text(encoding="utf-8")
-        )
-    except (OSError, ValueError):
-        return False
-    return isinstance(config, dict) and bool(
-        str(config.get("license_number") or "").strip()
-    )
-
-
-def totalsegmentator_heart_model_present() -> bool:
-    """Whether TotalSegmentator has downloaded its heartchambers_highres model."""
-    weights = os.environ.get("TOTALSEG_WEIGHTS_PATH")
-    folder = Path(weights) if weights else totalsegmentator_home() / "nnunet/results"
-    return folder.is_dir() and any(folder.glob(f"{TOTALSEGMENTATOR_HEART_MODEL}*"))
 
 
 class MONAIPhysioSimulation(ScriptedLoadableModule):

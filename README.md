@@ -2,8 +2,8 @@
 
 **MONAIPhysio** is a 3D Slicer extension for simulating physiological motion
 and connecting Slicer to NVIDIA Omniverse, built on
-[MONAI-Physio](https://github.com/Project-MONAI/monai-physio). It holds two
-modules, both in Slicer's **Simulation** category:
+[MONAI-Physio](https://github.com/Project-MONAI/monai-physio). It holds three
+modules, all in Slicer's **Simulation** category:
 
 - **MONAI Physio USD Export** writes Slicer surface models, or tetrahedral or
   hexahedral volume meshes made from them, to an OpenUSD file, keeping
@@ -12,6 +12,11 @@ modules, both in Slicer's **Simulation** category:
   heartbeat of heart motion, or both together (the heart beating while the
   lungs breathe) from one chest CT, and loads the moving surfaces and the
   warped 4D-CT as Slicer sequences, with an animated USD for Omniverse.
+- **MONAI-Physio Aortic Flow** simulates the blood flow in the aorta of one
+  chest CT, driven by that CT's simulated heartbeat (1D, 3D rigid-wall or 3D
+  fluid-structure interaction), and loads the flow as sequences: the lumen or
+  centerline colored by velocity, streamlines, and the velocity field as a
+  transform the Transforms module can show.
 
 ![USD export of the sample models](docs/images/export-usd.png)
 
@@ -29,13 +34,14 @@ TotalSegmentator academic license (see below).
 
 ## Requirements
 
-| | USD Export: surface, hexahedra | USD Export: tetrahedra | Simulation (respiratory, cardiac, combined) |
-| --- | --- | --- | --- |
-| Slicer | 5.10 or newer (Python 3.12) | same | same |
-| PyTorch | installed by setup (CPU build is enough) | CUDA build | CUDA build |
-| GPU | not needed | CUDA GPU | CUDA GPU with 16 GB or more (about 15 GB used in [validation](docs/VALIDATION.md)) |
-| System memory | | | about 40 GB free, RAM plus page file, for a 512x512 chest CT (respiratory peak 37 GB, cardiac 24 GB; the combined simulation runs the two fits one after the other) |
-| Disk | several GB for the Python packages | same | plus about 1.4 GB of network weights, and, for a 4D-CT, disk space for every frame (tutorial 13 measured about 0.4 GB each for its chest CT) |
+| | USD Export: surface, hexahedra | USD Export: tetrahedra | Simulation (respiratory, cardiac, combined) | Aortic flow |
+| --- | --- | --- | --- | --- |
+| Slicer | 5.10 or newer (Python 3.12) | same | same | same |
+| PyTorch | installed by setup (CPU build is enough) | CUDA build | CUDA build | CUDA 12 or 13 build (NVIDIA publishes cuDSS only for those) |
+| Other packages | | | | scikit-image, netgen-mesher and NVIDIA cuDSS, installed by **Set up aortic flow...** |
+| GPU | not needed | CUDA GPU | CUDA GPU with 16 GB or more (about 15 GB used in [validation](docs/VALIDATION.md)) | as the cardiac simulation for 1D and 3D rigid wall (peaks of 23 and 17 GB in [validation](docs/VALIDATION.md)); the FSI model peaked at 59 GB |
+| System memory | | | about 40 GB free, RAM plus page file, for a 512x512 chest CT (respiratory peak 37 GB, cardiac 24 GB; the combined simulation runs the two fits one after the other) | as the cardiac simulation |
+| Disk | several GB for the Python packages | same | plus about 1.4 GB of network weights, and, for a 4D-CT, disk space for every frame (tutorial 13 measured about 0.4 GB each for its chest CT) | plus netgen-mesher and cuDSS (several hundred MB) |
 
 PyTorch is always installed, because MONAI-Physio depends on it (and on
 torch-geometric and Warp); setup also installs torch-scatter, which the
@@ -60,6 +66,8 @@ Downloads happen only on these actions:
 | First cardiac **Apply** (asks first) | Pretrained Duke heart-motion network and heart shape model into `~/.monai_physio/network_weights` | MONAI-Physio's GitHub release |
 | First **Apply** with the TotalSegmentator heart segmenter (asks first) | TotalSegmentator's models (`total`, `lung_vessels`, `body`, `heartchambers_highres` and `tissue_4_types`), about 2 GB, into `~/.totalsegmentator` | TotalSegmentator's download locations |
 | First combined **Apply** (asks first) | Both pretrained networks above | as above |
+| **Set up aortic flow...** (asks first) | MONAI-Physio's `aorta` extra (scikit-image, netgen-mesher: LGPL-2.1, bundles OpenCASCADE) and `nvidia-cudss-cu12` or `-cu13` | PyPI |
+| First aortic flow **Apply** (asks first) | The Duke heart-motion network, as the cardiac simulation; TotalSegmentator's models or NV-Segment-CTMR's weights, for the chosen segmenters | as above |
 | **Download sample models** / **Download sample** | Sample model scene (80 MB) / chest CT (89 MB), cached | this repository's `Data` release |
 
 The first setup and the first run of each simulation are therefore much slower
@@ -361,6 +369,76 @@ them. The heart beats independently of the breath.
 The combined simulation needs both pretrained networks (downloaded once, after
 asking) and the memory and GPU of the single simulations.
 
+## Aortic flow simulation
+
+**MONAI-Physio Aortic Flow** follows MONAI-Physio's cardiac tutorial 0 and
+[Tutorials 19-21](https://github.com/Project-MONAI/monai-physio/tree/main/tutorials)
+on the selected chest CT. One **Apply** runs four steps, each in its own
+process, writing into a subfolder of the output folder named after the CT:
+
+1. **Heart**: the cardiac simulation above (heart segmenter, **Frames per
+   heartbeat**, **Heart rate**), without the 4D-CT or USD.
+2. **Inflow**: the left ventricle of the heart segmentation is warped through
+   50 stages of the predicted heartbeat, as tutorial 13 warps its labelmap
+   (nearest-neighbor, with the cardiac simulation's motion confinement), and
+   its volume loss gives the aortic inflow
+   (`AortaProcessFlow.lv_volumes_ml` and `lv_inflow`, as in Tutorials 19-21).
+   The log reports the left ventricle's volume range, stroke volume, ejection
+   fraction and cardiac output. A heart segmentation without a left ventricle
+   (NV-Segment-CTMR on non-contrast CTs) stops the run.
+3. **Aorta**: the aorta and its arch branches (brachiocephalic trunk, left
+   common carotid and left subclavian arteries), each branch an outlet.
+   **Aorta segmenter** is TotalSegmentator's open `total` task by default (no
+   license; with the TotalSegmentator heart segmenter its labels are reused, as
+   that run already performs the `total` task) or NV-Segment-CTMR, the
+   segmenter of Tutorials 19-21. A branch that is not found has no outlet; the
+   log warns.
+4. **Flow**: the model chosen under **Flow**, with the tutorials' settings
+   (three beats; time step 5 ms for 3D and 2.5 ms for FSI; 2 mm elements; FSI
+   spacing 1.25 mm; frames every 0.03 s):
+   - **1D rigid wall** (Tutorial 19): section-averaged flow along the
+     centerline; minutes.
+   - **3D rigid wall** (Tutorial 20): Navier-Stokes in the lumen; needs cuDSS.
+   - **3D fluid-structure interaction** (Tutorial 21): an elastic wall; needs
+     cuDSS. About an hour, and a GPU with about 60 GB of memory, in
+     validation.
+
+   **Systolic** and **Diastolic pressure** (default 112/78 mmHg, the
+   tutorials' example patient) are the patient's cuff pressures, inputs: the
+   outlets are calibrated so the simulated root pressure matches them. They
+   are not results. The tutorials' files (`fields.npz`, `summary.json`, the
+   plots and meshes) are written to `flow_<model>/`.
+
+With **Reuse completed steps** (on by default) a step is skipped when its
+inputs (the CT's SHA-256, its settings, the MONAI-Physio version) are those
+recorded in `steps.json` and its outputs exist, unless a step it reads reran.
+Changing only the flow model or the pressures therefore reruns only the flow.
+
+Results load under two browsers. **Cardiac motion** holds the **Heart
+surfaces**. **Aortic flow** covers the last simulated beat in seconds, playing
+in real time:
+
+- 3D and FSI: **Aorta lumen**, the lumen mesh colored by speed (for FSI it moves
+  with the wall), and **Aorta streamlines**, instantaneous streamlines of each
+  frame's velocity, seeded on the aortic root.
+- 1D: **Aorta centerline**, a tube of the lumen's equivalent radius colored by
+  the section-mean velocity, and the static **Aorta lumen surface**.
+- **Aorta velocity**: a transform sequence whose displacement is how far blood
+  moves in one frame interval (velocity x 0.03 s). It is shown as arrows inside
+  the lumen; the Transforms module changes its glyphs, grid or contours. For 1D
+  it is the section-mean velocity along the centerline, in the trunk only.
+
+**Aorta labels** (the segmentation) and an **Aortic flow summary** table (the
+inflow, the simulated root pressures, outlet flow shares and peak velocity)
+load too.
+
+These are the tutorials' educational models: rigid or simple elastic walls,
+Newtonian blood, outlet resistances and compliances assumed and calibrated to
+the input pressures, and no convergence study of the 3D meshes or time steps.
+The heart model's left ventricle comes from a shape model fitted to the CT, so
+its stroke volume can differ from the patient's. The results are not for
+clinical use.
+
 ## What is preserved
 
 | Slicer property | USD result |
@@ -401,16 +479,19 @@ from MONAIPhysioExportUSD import MONAIPhysioExportUSDTest
 MONAIPhysioExportUSDTest().runTest()
 from MONAIPhysioSimulation import MONAIPhysioSimulationTest
 MONAIPhysioSimulationTest().runTest()
+from MONAIPhysioAortaFlow import MONAIPhysioAortaFlowTest
+MONAIPhysioAortaFlowTest().runTest()
 ```
 
 They create and remove their own nodes, and do not download data or clear
 your scene. Slicer's extension factory runs them, with Slicer's generic module
 tests, on Windows, macOS and Linux every night.
 
-[`tools/slicer_validation.py`](tools/slicer_validation.py) runs both modules
+[`tools/slicer_validation.py`](tools/slicer_validation.py) runs the modules
 end to end in an installed Slicer: setup, self-tests, export of the sample
-models and a respiratory simulation of the sample CT. The cardiac and combined
-simulations are not covered by it. It installs packages and
+models, a respiratory simulation of the sample CT and, in its `aorta` phase,
+the aortic flow setup and an aortic flow of the sample CT. The cardiac and
+combined simulations are not covered by it. It installs packages and
 downloads data, so use a Slicer you can restore; see
 [VALIDATION.md](docs/VALIDATION.md).
 
