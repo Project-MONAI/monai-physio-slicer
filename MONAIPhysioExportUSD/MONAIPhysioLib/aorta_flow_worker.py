@@ -77,6 +77,9 @@ DT_S = {"3d": 0.005, "fsi": 0.0025}
 ELEMENT_SIZE_MM = 2.0
 FSI_SPACING_MM = 1.25
 FRAME_INTERVAL_S = 0.03
+# Format of the flow step's Slicer views (views.json); a change reruns the
+# flow step of a reused folder. 2: views.json records the root inlet.
+VIEWS_VERSION = 2
 
 # Stages of the heartbeat whose LV volume gives the inflow: Tutorial 13's
 # labelmaps give 100 frames over three beats, about 33 per beat; 50 is the
@@ -162,6 +165,7 @@ def step_inputs(args: argparse.Namespace, ct_sha256: str) -> dict[str, dict[str,
             "heart_rate_bpm": args.heart_rate,
             "systolic_mmhg": args.systolic,
             "diastolic_mmhg": args.diastolic,
+            "views": VIEWS_VERSION,
         },
     }
 
@@ -538,6 +542,7 @@ def run_flow(args: argparse.Namespace, layout: Layout) -> None:
             result["mesh"], result["frames"], result["geometry"]["ports"],
             layout.slicer, FRAME_INTERVAL_S,
         )
+    frames["inlet"] = views.inlet(result["geometry"]["ports"]["root"])
     frames["frame_interval_s"] = FRAME_INTERVAL_S
     frames["files"] = {k: str(v) for k, v in saved.items()}
     layout.views_json.write_text(json.dumps(frames), encoding="utf-8")

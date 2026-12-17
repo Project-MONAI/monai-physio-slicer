@@ -11,6 +11,8 @@ simulated beat, one file of each kind per frame:
   instantaneous streamlines of that frame's velocity, seeded on the root inlet.
 - 1D: ``centerline_fNNN.vtp``, a tube of the lumen's equivalent radius along
   the centerline with the section-mean ``velocity_m_s`` and ``pressure_mmhg``.
+- All: the root inlet's center, outward normal and equivalent radius
+  (``inlet``), where Slicer places the default streamline seed region.
 - All: ``velocity_fNNN.mha``, an ITK displacement field on a regular grid over
   the lumen: the distance (mm) blood moves in one frame interval, velocity x
   interval, zero outside the lumen. For 1D it is the section-mean velocity
@@ -42,6 +44,18 @@ TRUNK_RADIUS_FACTOR = 1.5
 
 def frame_name(kind: str, index: int, suffix: str) -> str:
     return f"{kind}_f{index:03d}{suffix}"
+
+
+def inlet(root_port: Any) -> dict[str, Any]:
+    """The root inlet's center (mm), outward unit normal and equivalent
+    radius (mm, sqrt(area / pi)) from AortaProcessGeometry's root port."""
+    import numpy as np
+
+    return {
+        "center_mm": [float(v) for v in root_port["center_mm"]],
+        "normal": [float(v) for v in root_port["normal"]],
+        "radius_mm": float(np.sqrt(float(root_port["area_mm2"]) / np.pi)),
+    }
 
 
 def field_grid(points_mm: Any, spacing_mm: float = FIELD_SPACING_MM) -> Any:

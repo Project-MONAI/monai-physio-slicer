@@ -427,6 +427,17 @@ in real time:
   moves in one frame interval (velocity x 0.03 s). It is shown as arrows inside
   the lumen; the Transforms module changes its glyphs, grid or contours. For 1D
   it is the section-mean velocity along the centerline, in the trunk only.
+- **Streamline seeds** and **Aorta streamlines from seeds**: a box placed 3 mm
+  inside the aortic root, across the flow as wide as half the root's
+  equivalent radius, and the streamlines traced forward from the seeds that
+  fill it through the shown frame's velocity: the lumen mesh's (3D and FSI) or
+  the section-mean field's (1D). Drag the box's handles in the 3D or slice
+  views to move, rotate or resize it; the lines follow it and the shown frame.
+  The module's **Streamlines** section sets the seed spacing, the maximum
+  length of a line and the radius of the tube drawn around it (0 draws
+  lines), and **Reset seed box** puts the box back. For 3D and FSI these lines
+  replace the fixed **Aorta streamlines** from the whole root inlet, which
+  stay loaded but hidden.
 
 **Aorta labels** (the segmentation) and an **Aortic flow summary** table (the
 inflow, the simulated root pressures, outlet flow shares and peak velocity)
