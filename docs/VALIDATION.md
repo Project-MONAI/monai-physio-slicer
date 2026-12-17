@@ -329,7 +329,26 @@ and does not install MONAI-Physio.
   - 2026-12-16, same Slicer: Stephen Aylward inspected the 3D rigid-wall
     result at peak systole by eye. The Transforms-module arrows point
     superiorly in the ascending aorta and inferiorly in the descending aorta.
-  - Still to check: whether the FSI's unconverged coupling steps matter.
+  - 2026-12-17, same Slicer: seeded streamlines.
+    - The module's self-test passed, including the seed box and its traced
+      streamlines on a synthetic lumen.
+    - The 3D rigid-wall flow was rerun for the sample CT, so that its views
+      record the root inlet (equivalent radius 14.8 mm). The flow step wrote
+      every output but its process did not exit; see the open item below.
+    - Those results were then loaded through the module. The seed box sat 3 mm
+      inside the root with a half-width of 7.4 mm. In each of the 34 frames,
+      all 100 seeds gave streamlines leaving the box downstream, 17 to 78 mm
+      along the root axis. Each trace took 16 to 65 ms.
+    - Stephen Aylward moved the seed box by hand in the GUI; the streamlines
+      followed it.
+  - Still to check:
+    - Whether the FSI's unconverged coupling steps matter.
+    - The streamline spin boxes, in the GUI.
+    - On 2026-12-17, the 3D flow step's process stopped exiting once its
+      outputs were written, four times in a row, once with the committed
+      worker. It printed VTK's leak report and then waited with a single
+      thread, and could not be killed. The same Slicer and machine exited
+      normally on 2026-12-16. The cause is not known.
 - GPUs other than the one above, including GPUs with less than 16 GB.
 - Visual comparison of exported USD appearance in Omniverse applications.
 - AutoRun of USD export in an interactive session (covered by the unit tests

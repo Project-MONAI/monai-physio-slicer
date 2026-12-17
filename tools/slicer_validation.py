@@ -581,6 +581,7 @@ def aortic_flow(validation: Validation) -> dict[str, Any]:
     if "Aorta velocity" not in sequences:
         raise RuntimeError(f"no velocity sequence: {sequences}")
     return {
+        **seeded_streamlines(widget),
         "minutes": round((time.time() - start) / 60, 1),
         "branches": result["aorta"].get("branches"),
         "inflow": result["inflow"],
@@ -589,6 +590,47 @@ def aortic_flow(validation: Validation) -> dict[str, Any]:
         "sequences": sequences,
         "gpu_memory_baseline_mib": int(baseline) if baseline else None,
         "gpu_memory_peak_mib": peak["mib"],
+    }
+
+
+def seeded_streamlines(widget: Any) -> dict[str, Any]:
+    """Trace the seeded streamlines of every flow frame: each frame must give
+    lines that leave the seed box downstream (along its flow axis)."""
+    import numpy as np
+    from vtk.util import numpy_support
+
+    streamlines = widget.logic.streamlines
+    if streamlines is None:
+        raise RuntimeError("no seed box or seeded streamlines were created")
+    sequence = next(
+        n for n in slicer.util.getNodesByClass("vtkMRMLSequenceNode")
+        if n.GetName() == "Aorta velocity"
+    )
+    browser = slicer.modules.sequences.logic().GetFirstBrowserNodeForSequenceNode(sequence)
+    streamlines.configure(tube_radius_mm=0.0)
+    matrix = slicer.util.arrayFromVTKMatrix(streamlines.roi.GetObjectToWorldMatrix())
+    axis, center = matrix[:3, 2], matrix[:3, 3]
+    lines, reach, seconds = [], [], []
+    for item in range(sequence.GetNumberOfDataNodes()):
+        browser.SetSelectedItemNumber(item)
+        start = time.perf_counter()
+        streamlines.update()
+        seconds.append(time.perf_counter() - start)
+        lines.append(streamlines.line_count)
+        mesh = streamlines.output.GetPolyData()
+        points = (
+            numpy_support.vtk_to_numpy(mesh.GetPoints().GetData())
+            if mesh is not None and mesh.GetNumberOfPoints() else np.zeros((1, 3))
+        )
+        reach.append(float(((points - center) @ axis).max()))
+    streamlines.configure(tube_radius_mm=widget.tube_radius.value)
+    if min(lines) == 0 or min(reach) <= 0.0:
+        raise RuntimeError(f"a frame gave no downstream streamlines: {lines}, {reach}")
+    return {
+        "seeds": streamlines.seed_count,
+        "streamlines_per_frame": [min(lines), max(lines)],
+        "streamline_reach_mm": [round(min(reach), 1), round(max(reach), 1)],
+        "trace_seconds": [round(min(seconds), 3), round(max(seconds), 3)],
     }
 
 

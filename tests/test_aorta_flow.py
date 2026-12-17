@@ -101,6 +101,13 @@ class SchedulingTests(unittest.TestCase):
                                       "--heart-rate", "70"]),
                 ["inflow", "flow"],
             )
+            # Older Slicer views rerun the flow alone.
+            with patch.object(worker, "VIEWS_VERSION", worker.VIEWS_VERSION + 1):
+                self.assertEqual(
+                    self.run_main(base + ["--model", "fsi", "--systolic", "120",
+                                          "--heart-rate", "70"]),
+                    ["flow"],
+                )
             # Without --reuse every step runs.
             self.assertEqual(self.run_main(base[:-1]), list(worker.STEPS))
             # A changed CT reruns everything.
@@ -355,6 +362,16 @@ class ViewTests(unittest.TestCase):
             self.assertGreater(start[:, 0].max(), 135.0)
             self.assertIn("speed_m_s", lines.point_data)
 
+    def test_inlet_of_the_root_port(self) -> None:
+        import numpy as np
+
+        port = {"label_id": 10, "center_mm": np.array([1.0, 2.0, 3.0]),
+                "normal": [0.0, 0.0, -1.0], "area_mm2": np.pi * 16.0}
+        self.assertEqual(views.inlet(port), {
+            "center_mm": [1.0, 2.0, 3.0], "normal": [0.0, 0.0, -1.0],
+            "radius_mm": 4.0,
+        })
+
     def test_1d_views_on_a_straight_tube(self) -> None:
         import itk
         import numpy as np
@@ -447,6 +464,9 @@ class FlowStepTests(unittest.TestCase):
         frames = json.loads(layout.views_json.read_text())
         summary = json.loads((layout.flow / "summary.json").read_text())
         self.assertEqual(len(frames["centerline"]), 33)
+        # The root inlet lies at the low-x leg's bottom (z near 10), facing down.
+        self.assertLess(frames["inlet"]["normal"][2], -0.9)
+        self.assertGreater(frames["inlet"]["radius_mm"], 3.0)
         self.assertTrue(Path(frames["lumen_surface"]).exists())
         self.assertIn("bct", summary["outlet_flow_shares"])
         # The root pressure is calibrated to the input within a few mmHg.
