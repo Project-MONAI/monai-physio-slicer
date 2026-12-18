@@ -331,6 +331,8 @@ class ViewTests(unittest.TestCase):
             files = views.write_views_3d(box["mesh"], frames, box["ports"], Path(tmp),
                                          0.03)
             np.testing.assert_allclose(files["times_s"], [0.0, 0.03])
+            # The first frame's simulated time places the frames in the heartbeat.
+            self.assertAlmostEqual(files["start_s"], 2.0)
             lumen = pv.read(files["lumen"][1])
             # FSI: the points move by the wall displacement (1 mm in z).
             np.testing.assert_allclose(np.asarray(lumen.points), points + [0, 0, 1])
@@ -393,6 +395,8 @@ class ViewTests(unittest.TestCase):
                                          series, 1.0, Path(tmp), 0.03)
             self.assertEqual(len(files["velocity"]), 33)
             self.assertAlmostEqual(files["times_s"][1], 0.03, places=6)
+            # The last beat starts one beat before the last sample (2.9975 s).
+            self.assertAlmostEqual(files["start_s"], 1.9975, places=6)
             tube = pv.read(files["centerline"][0])
             self.assertIn("velocity_m_s", tube.point_data)
             np.testing.assert_allclose(tube.point_data["pressure_mmhg"], 90.0)

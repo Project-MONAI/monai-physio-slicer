@@ -414,30 +414,93 @@ inputs (the CT's SHA-256, its settings, the MONAI-Physio version) are those
 recorded in `steps.json` and its outputs exist, unless a step it reads reran.
 Changing only the flow model or the pressures therefore reruns only the flow.
 
-Results load under two browsers. **Cardiac motion** holds the **Heart
-surfaces**. **Aortic flow** covers the last simulated beat in seconds, playing
-in real time:
+Results load as one sequence browser, **Aortic flow**, that covers the last
+simulated beat in seconds and starts playing in a loop at real-time rate (the
+Sequences toolbar pauses it; on the test machine the 3D result played at
+about 0.35 times real time, retracing the seeded streamlines every frame).
+Each frame holds:
 
+- **Heart surfaces** at that moment of the heartbeat: the computed heart stage
+  nearest the frame's phase (with 10 frames per heartbeat, within 0.05 of a
+  beat). The flow's simulated time runs on the inflow's time axis, whose zero
+  is heart stage 0. Results written before the worker recorded the beat's
+  start time (`start_s` in `views.json`) use the first time saved in the flow
+  folder's `time.npz` (3D and FSI); without it the heart starts at its first
+  stage and the log says so. The heart is colored by how far its surface has
+  moved from the reference heart (`DeformationMagnitude`, mm), white for still
+  to magenta for the largest motion of all the shown stages (Slicer's
+  CoolTint3 table), a hue the flow's colors do not use.
 - 3D and FSI: **Aorta lumen**, the lumen mesh colored by speed (for FSI it moves
   with the wall), and **Aorta streamlines**, instantaneous streamlines of each
   frame's velocity, seeded on the aortic root.
 - 1D: **Aorta centerline**, a tube of the lumen's equivalent radius colored by
   the section-mean velocity, and the static **Aorta lumen surface**.
 - **Aorta velocity**: a transform sequence whose displacement is how far blood
-  moves in one frame interval (velocity x 0.03 s). It is shown as arrows inside
-  the lumen; the Transforms module changes its glyphs, grid or contours. For 1D
-  it is the section-mean velocity along the centerline, in the trunk only.
-- **Streamline seeds** and **Aorta streamlines from seeds**: a box placed 3 mm
-  inside the aortic root, across the flow as wide as half the root's
-  equivalent radius, and the streamlines traced forward from the seeds that
-  fill it through the shown frame's velocity: the lumen mesh's (3D and FSI) or
-  the section-mean field's (1D). Drag the box's handles in the 3D or slice
-  views to move, rotate or resize it; the lines follow it and the shown frame.
-  The module's **Streamlines** section sets the seed spacing, the maximum
-  length of a line and the radius of the tube drawn around it (0 draws
-  lines), and **Reset seed box** puts the box back. For 3D and FSI these lines
-  replace the fixed **Aorta streamlines** from the whole root inlet, which
-  stay loaded but hidden.
+  moves in one frame interval (velocity x 0.03 s). For 1D it is the
+  section-mean velocity along the centerline, in the trunk only. It has two
+  displays, both limited to the lumen: arrows (**Aorta velocity arrows**,
+  shown) and contours (**Aorta velocity contours**, hidden).
+  - The module's **Speed range** section sets one minimum and maximum speed
+    (m/s), by default 0.05 and 1.0 (about a healthy aorta's peak systolic
+    speed), in steps of 0.01 m/s. **Use peak** sets the maximum to the
+    fastest speed in any frame of the loaded results, rounded up to 0.01 m/s;
+    the section also shows the simulation's own peak from its summary, which
+    can be higher because the frames sample only the last beat every 0.03 s
+    (sample CT: 0.70 m/s over the frames, 0.77 m/s simulated). The lumen,
+    the arrows and the contours take the same colors over that range from
+    the module's table, **Aorta speed scale**: dark blue for slow, then
+    blue, cyan, green, yellow, orange and red, to dark red for fast, so
+    speeds a tenth of the range apart differ in hue; speeds outside the
+    range take the end colors. The streamlines span the same range with a
+    scale of their own, **Aorta streamline scale**: black for slow, then
+    red and yellow, to white for fast, so they stand apart from the arrows
+    where both are shown. Loading results sets the maximum to their peak speed. The
+    arrows and contours use a color node, **Aorta speed colors**, that maps
+    each displacement in one frame interval to the color of its speed; the
+    module reapplies it whenever it changes the arrows or contours, because
+    showing a transform display makes Slicer give it its own default colors.
+    The colors always span the range, and only geometry within it is drawn:
+    arrows outside it are not drawn, the seeded streamlines are cut where
+    their speed leaves it (each part kept within it), and the contours lie
+    within it; so for example the slow flow near the wall can be hidden, or
+    one band of speeds shown in full color. The lumen stays whole as the
+    vessel's outline (its surface is the wall, where blood is still). The minimum is at least 0.01 m/s: still grid points
+    outside the lumen would otherwise draw as lines. The 1D centerline keeps
+    its own range of the signed section-mean velocity.
+  - The **Arrows** section shows or hides the arrows and sets their spacing,
+    length scale (percent of the distance moved in one frame interval) and
+    diameter (default 1.5 mm; thicker arrows reach through the wall and hide
+    the contours). The Transforms module edits the same arrows and has their
+    other options.
+  - The **Contours** section shows or hides surfaces (3D views) where blood
+    moves at a number of speeds (default 3, at most 10) that divide the speed
+    range evenly, and sets their resolution and opacity; the speeds outlined
+    are listed at the bottom of the section (by default 0.29, 0.53 and 0.76
+    m/s). A speed well below the peak gives a surface just inside the wall that
+    hides the faster core.
+  - Each section can also draw its display in the slice views. The slice
+    views are centered on the aortic root and the labels drawn as outlines.
+    Axial slices cut the flow across, so its in-plane arrows are short
+    there; the sagittal and coronal slices show it lengthwise.
+- **Streamline seeds**, **Streamline seed ball** and **Aorta streamlines from
+  seeds**: one point, the center of a ball whose radius is half the root's
+  equivalent radius and whose near surface lies 3 mm inside the aortic root
+  along the flow. Seeds fill the ball on a grid along the CT's axes through
+  the point; seeds that fall outside the lumen start no line. The streamlines
+  are traced forward from the seeds through the shown frame's velocity: the
+  lumen mesh's (3D and FSI) or the section-mean field's (1D). Drag the point in
+  the 3D or slice views to move the ball (it cannot be deleted or added to);
+  the ball shows as a translucent sphere, and as a circle in the slice views,
+  and the lines follow it and the shown frame. The module's **Streamlines**
+  section shows or hides them (hidden lines are not traced) and sets the
+  ball's radius (0 seeds one line at the point), the seed spacing (default
+  3 mm: about 80 lines in the sample CT's 7.4 mm ball, retraced at about 11
+  frames per second during playback; 1.5 mm gives about 480 lines and about 4
+  frames per second), the maximum length of a line and the radius of the tube
+  drawn around it (0 draws lines), and **Reset seeds** puts the ball back at
+  its first place and size. For 3D and FSI these lines replace the fixed
+  **Aorta streamlines** from the whole root inlet, which stay loaded but
+  hidden.
 
 **Aorta labels** (the segmentation) and an **Aortic flow summary** table (the
 inflow, the simulated root pressures, outlet flow shares and peak velocity)

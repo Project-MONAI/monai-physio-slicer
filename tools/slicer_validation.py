@@ -595,21 +595,23 @@ def aortic_flow(validation: Validation) -> dict[str, Any]:
 
 def seeded_streamlines(widget: Any) -> dict[str, Any]:
     """Trace the seeded streamlines of every flow frame: each frame must give
-    lines that leave the seed box downstream (along its flow axis)."""
+    lines that leave the seed ball downstream (along the root inlet's flow)."""
     import numpy as np
     from vtk.util import numpy_support
 
     streamlines = widget.logic.streamlines
     if streamlines is None:
-        raise RuntimeError("no seed box or seeded streamlines were created")
+        raise RuntimeError("no seed ball or seeded streamlines were created")
     sequence = next(
         n for n in slicer.util.getNodesByClass("vtkMRMLSequenceNode")
         if n.GetName() == "Aorta velocity"
     )
     browser = slicer.modules.sequences.logic().GetFirstBrowserNodeForSequenceNode(sequence)
     streamlines.configure(tube_radius_mm=0.0)
-    matrix = slicer.util.arrayFromVTKMatrix(streamlines.roi.GetObjectToWorldMatrix())
-    axis, center = matrix[:3, 2], matrix[:3, 3]
+    # The inflow runs against the inlet's outward normal (LPS to RAS: x, y negate).
+    axis = np.array([1.0, 1.0, -1.0]) * np.asarray(widget.inlet["normal"], dtype=float)
+    axis /= np.linalg.norm(axis)
+    center = streamlines.center_point()
     lines, reach, seconds = [], [], []
     for item in range(sequence.GetNumberOfDataNodes()):
         browser.SetSelectedItemNumber(item)
@@ -622,7 +624,7 @@ def seeded_streamlines(widget: Any) -> dict[str, Any]:
             numpy_support.vtk_to_numpy(mesh.GetPoints().GetData())
             if mesh is not None and mesh.GetNumberOfPoints() else np.zeros((1, 3))
         )
-        reach.append(float(((points - center) @ axis).max()))
+        reach.append(float(((points - center) @ axis).max()) - streamlines.radius_mm)
     streamlines.configure(tube_radius_mm=widget.tube_radius.value)
     if min(lines) == 0 or min(reach) <= 0.0:
         raise RuntimeError(f"a frame gave no downstream streamlines: {lines}, {reach}")

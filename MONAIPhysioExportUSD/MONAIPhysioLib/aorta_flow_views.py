@@ -13,6 +13,10 @@ simulated beat, one file of each kind per frame:
   the centerline with the section-mean ``velocity_m_s`` and ``pressure_mmhg``.
 - All: the root inlet's center, outward normal and equivalent radius
   (``inlet``), where Slicer places the default streamline seed region.
+- All: the frame times from the first frame (``times_s``) and the first
+  frame's simulated time (``start_s``). Simulated time runs on the inflow's
+  time axis, whose zero is heart stage 0, so Slicer shows each frame with the
+  heart stage of phase ((start_s + t) / beat) mod 1.
 - All: ``velocity_fNNN.mha``, an ITK displacement field on a regular grid over
   the lumen: the distance (mm) blood moves in one frame interval, velocity x
   interval, zero outside the lumen. For 1D it is the section-mean velocity
@@ -203,7 +207,7 @@ def write_views_3d(
             grid, sample_velocity(lumen, grid) * frame_interval_s * 1e3, path
         )
         files["velocity"].append(str(path))
-    return {"times_s": (times - times[0]).tolist(), **files}
+    return {"times_s": (times - times[0]).tolist(), "start_s": float(times[0]), **files}
 
 
 def trunk_sections(grid: Any, surface: Any, centerline: Any) -> tuple[Any, Any]:
@@ -281,4 +285,8 @@ def write_views_1d(
         field = section_velocity_field(trunk, nearest, tangent, velocity[step])
         write_displacement_field(grid, field * frame_interval_s * 1e3, path)
         files["velocity"].append(str(path))
-    return {"times_s": (times[picked] - times[picked[0]]).tolist(), **files}
+    return {
+        "times_s": (times[picked] - times[picked[0]]).tolist(),
+        "start_s": float(times[picked[0]]),
+        **files,
+    }

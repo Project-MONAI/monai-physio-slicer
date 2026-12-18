@@ -341,9 +341,153 @@ and does not install MONAI-Physio.
       along the root axis. Each trace took 16 to 65 ms.
     - Stephen Aylward moved the seed box by hand in the GUI; the streamlines
       followed it.
+  - 2026-12-17, same Slicer: the Streamlines, Arrows and Contours sections.
+    - The module's self-test passed, including hiding the streamlines (no
+      trace while hidden) and styling the arrows and contours independently,
+      as two display nodes of 'Aorta velocity'.
+    - The same 3D results were loaded through the module's widget, and its
+      check boxes and fields were set by script. Arrows alone, contours alone
+      (0.45 m/s and 0.25/0.5/0.75 m/s) and all three together rendered in the
+      3D view at frame 15, and contours drew as lines in the red slice view.
+      Both display nodes stayed on the proxy when the frame changed. Turning
+      contours on took 0.19 s; a frame change with all three shown, 0.24 s.
+      An invalid speed list left the contours unchanged and showed a message.
+    - Arrow speed range: a minimum of 0.2 m/s at frame 15 removed the short,
+      near-wall arrows and kept those of the core flow (checked by
+      screenshot). A minimum above the maximum left the arrows unchanged
+      and showed a message.
+    - At this heart's speeds (peak 0.77 m/s, 99.9th percentile 0.48 m/s) a
+      0.25 m/s contour lies just inside the wall, so the default speeds were
+      set to 0.4, 0.6 and 0.8 m/s.
+    - Stephen Aylward reported that contours did not work and that no
+      display showed in the slice views. Found by script and screenshots:
+      - The contours were computed (a 7,894-point surface for 0.25 m/s) but
+        the 5 mm arrows reached through the wall and hid them; at opacity 1
+        they showed. A 0 m/s minimum also drew the still grid points outside
+        the lumen as columns of black lines (883,872 arrow points; 83,359
+        with 0.01 m/s). The arrows now default to 1.5 mm with a minimum of
+        at least 0.01 m/s, and the 0.4 m/s contours show among them.
+      - In the slice views both displays were drawn, but axial slices cut
+        the flow across (short in-plane arrows), the label fill competed and
+        the slices need not cross the aorta. The slices are now centered on
+        the aortic root with outlined labels; the sagittal view showed the
+        arrows along the aorta.
+  - 2026-12-17, same Slicer: one 'Aortic flow' sequence with the heart.
+    - The self-test passed: one browser with the heart, lumen, streamlines
+      and velocity sequences; each frame's heart stage nearest its phase;
+      start_s read from time.npz for older views.
+    - The 3D results (views without start_s) loaded in 7.8 s as one browser,
+      playing, shown in the Sequences toolbar. The first frame's time from
+      time.npz (2.01 s, a 1 s beat) put the 34 frames at heart stages 0, 0,
+      1, ..., 9, 0, 0. Playing, 79 frames changed in 4 s, about 0.6 times
+      real time.
+    - Stephen Aylward found the seeded streamlines stayed at one frame while
+      the sequence played. A frame change sends the lumen proxy only
+      MeshModifiedEvent (counted by script), not the ModifiedEvent they
+      followed; earlier per-frame checks had traced explicitly. They now
+      follow MeshModifiedEvent (3D, FSI) or TransformModifiedEvent (1D),
+      and the self-test checks that a frame change schedules a trace for
+      both. Playing the 3D results, all 13 frames sampled had different
+      lines; 57 frames changed in 5 s, about 0.35 times real time.
+    - At Stephen Aylward's request the seed box now follows the CT's axes.
+      For the sample CT (IJK-to-RAS directions diag(-1, 1, -1)) it lay at the
+      same center with the same rotation as the CT, half-widths 7.39, 7.39
+      and 0.5 mm (thin along S, the axis nearest the root's flow), and Reset
+      seed box restored it. In frames 0 to 30, 79 of its 100 seeds started
+      streamlines; the others lie in corners outside the lumen.
+  - 2026-12-17, same Slicer: one speed range and colors for every display,
+    a number of contours, and a seed ball in place of the box.
+    - Stephen Aylward asked whether the arrows and streamlines share a
+      colormap. They did not: the streamlines and lumen used Slicer's
+      Rainbow table over 0 m/s to the peak speed, the arrows and contours the
+      transform display's default green-to-red colors in mm. Also, Slicer's
+      Rainbow table runs red (slow) to violet (fast).
+    - All four now take one table over one speed range (default 0.05 to 1.0
+      m/s). The arrows and contours use a procedural color node sampled from
+      that table at the middle of each table entry's speeds, in mm per frame
+      interval. With ColdToHotRainbow (dark blue to dark red), over 41 speeds
+      from 0.05 to 1.0 m/s the largest channel difference between the arrows'
+      colors and the streamlines' was 0.0098. Stephen Aylward asked for a
+      heat-like scale; Slicer's Plasma (0.0039) was then too subtle over its
+      slow half (dark blue to purple). The module now builds its own heat
+      table, 'Aorta speed heat': dark red, red, orange, yellow, pale yellow,
+      its brightness rising with speed (checked by the self-test). Over 41
+      speeds in the range 0.05 to 0.70 m/s (Use peak) the largest difference
+      was 0.0078, and the arrows and contours kept the colors after showing
+      the contours. At peak systole (frame 15) the screenshots showed dark
+      red to orange in the aorta and yellow in the narrow distal segment.
+    - Stephen Aylward found the streamlines and arrows all red. Along the
+      streamlines at frame 15 the speed runs mostly 0.19 to 0.36 m/s (5th to
+      95th percentile 0.09 to 0.36), a third of the range, which the heat
+      scale gives as reds. The table is now 'Aorta speed scale', of many
+      hues: dark blue, blue, cyan, green, yellow, orange, red, dark red;
+      colors a tenth of the range apart differ by at least 0.21 in a channel
+      (checked by the self-test). Loading results now sets the maximum to
+      their peak (0.70 m/s). At frame 15 the screenshots showed blue lines
+      and arrows in the arch, green down the descending aorta and yellow to
+      red in the narrow distal segment; the largest arrow-to-streamline
+      color difference was 0.0098.
+    - Stephen Aylward asked that the colors follow the range and geometry
+      outside it be hidden. The colors already spanned the range; the arrows
+      were already limited to it. The seeded streamlines are now clipped to
+      it (vtkClipPolyData at both bounds, so a line is cut where its speed
+      crosses one). The self-test checks the cut points and speeds on a 0 to
+      1 m/s line and that lines wholly outside the range draw nothing but
+      are still counted. In the GUI at frame 15 with 0.20 to 0.40 m/s the
+      drawn streamline speeds were exactly 0.20 to 0.40 m/s (125,688 of
+      150,832 points at 0.05 to 0.70 m/s), the colors ran blue to red
+      within the range, and the distal segment, above 0.40 m/s, was empty
+      of lines and arrows (screenshots). Playing, 81 frames changed in 5 s.
+      The lumen is not clipped: its surface is the wall, where the speed is
+      zero.
+    - Stephen Aylward asked for streamline colors drastically different
+      from the arrows' and chose black, red, yellow, white. The streamlines
+      (seeded and fixed) now use the table 'Aorta streamline scale' over the
+      same speed range; the lumen, arrows and contours keep 'Aorta speed
+      scale'. The self-test checks which displays use which table and the
+      scale's black, red and white stops. In the GUI at frame 15 the seeded
+      lines ran dark red to red in the arch and yellow to white down the
+      descending aorta, the arrows still blue to red (screenshots); with
+      0.20 to 0.40 m/s the drawn speeds were again exactly 0.20 to 0.40 m/s
+      (125,688 points) and playback changed 86 frames in 5 s.
+    - The heart had been colored by its active DeformationMagnitude array in
+      Slicer's default colors, overriding the heart color. At Stephen
+      Aylward's request it now has colors of its own: Slicer's CoolTint3,
+      white to magenta (first CoolTint1, white to cyan, until the speed
+      scale took cyan), over 0 to the largest motion of the shown stages
+      (27.3 mm for the sample CT). The self-test checks the heart's table, array
+      and range, and that it differs from the flow's.
+    - Found by script in the GUI, not by the self-test (no displayable
+      managers there): making the arrows visible gave them Slicer's
+      'Displacement to color' node in place of the speed colors. The module
+      now sets the speed colors back after each visibility change; after
+      showing the contours and playing for 5 s, both displays still used
+      them.
+    - Contours: 3 by default, dividing the range evenly (0.29, 0.53 and 0.76
+      m/s at the defaults; levels 8.625, 15.75 and 22.875 mm), listed at the
+      bottom of the Contours section. The self-test checks the levels,
+      their change with the range and the number kept across ranges.
+    - Seed ball: for the sample CT the 'Streamline seeds' point lay 10.4 mm
+      inside the root along the flow with radius 7.4 mm. With 1.5 mm spacing
+      it seeded 485 lines, and playback changed 20 frames in 5 s; with the
+      new 3 mm default, 81 lines and 54 frames in 5 s (about 0.33 times real
+      time, as the box's 79 lines). The self-test checks the seed count and
+      positions, the grid along turned image axes, moving the point, radius
+      0 and Reset seeds.
+    - Use peak: showing frame 0 (its own fastest lumen speed 0.11 m/s), it
+      set the maximum to 0.70 m/s, the fastest of all 34 frames (0.696 m/s,
+      frame 15), and the label also gave the summary's 0.77 m/s over every
+      simulated step. The self-test checks that the peak comes from a frame
+      other than the shown one. The speed boxes step by 0.01 m/s (one step
+      up gave 0.71 m/s and the range followed).
+    - 2026-12-18: Stephen Aylward reported that he had validated all of the
+      module's functions by hand in the GUI: the Streamlines, Speed range,
+      Arrows and Contours controls, dragging the seed point and the colors.
   - Still to check:
     - Whether the FSI's unconverged coupling steps matter.
-    - The streamline spin boxes, in the GUI.
+    - 1D and FSI results in the GUI, and the heart's timing against the flow
+      by eye (ejection while the ventricle contracts), unless covered by
+      that report.
     - On 2026-12-17, the 3D flow step's process stopped exiting once its
       outputs were written, four times in a row, once with the committed
       worker. It printed VTK's leak report and then waited with a single
