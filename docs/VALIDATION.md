@@ -476,18 +476,50 @@ and does not install MONAI-Physio.
       0 and Reset seeds.
     - Use peak: showing frame 0 (its own fastest lumen speed 0.11 m/s), it
       set the maximum to 0.70 m/s, the fastest of all 34 frames (0.696 m/s,
-      frame 15), and the label also gave the summary's 0.77 m/s over every
-      simulated step. The self-test checks that the peak comes from a frame
+      frame 15), and the label also gave the summary's 0.77 m/s (first
+      described as over every simulated step; corrected on 2026-12-18, see
+      below). The self-test checks that the peak comes from a frame
       other than the shown one. The speed boxes step by 0.01 m/s (one step
       up gave 0.71 m/s and the range followed).
     - 2026-12-18: Stephen Aylward reported that he had validated all of the
       module's functions by hand in the GUI: the Streamlines, Speed range,
       Arrows and Contours controls, dragging the seed point and the colors.
+  - 2026-12-18, same Slicer: findings of an independent review of 4b49680.
+    - The heart was out of step with the flow. The flow workflows start
+      their simulated time in the middle of the heart's filling
+      (`AortaProcessFlow.beat_start_s`), which the module did not add: for
+      the sample CT the heart played 0.29 of a beat late, so the aorta's
+      peak flow (frame 15) showed the heart at phase 0.46, refilling. The
+      worker now records that start (`inflow_start_s`, also computed for
+      reused results) and the module adds it. On the sample's 3D result in
+      Slicer, the lumen's speed now rises from frame 11 (phase 0.05, left
+      ventricle 82 mL, its largest), peaks at frame 15 (0.70 m/s, phase
+      0.17, 69 mL, heart stage 0.2) and has fallen to 0.20 m/s at the
+      ventricle's smallest volume (54 mL, phase 0.38). A standalone test
+      checks the convention against the core's inlet flow, and the
+      self-test the stage choice. Not checked by eye.
+    - The peak-speed label was wrong: the summary's higher peak (0.77 m/s
+      against the shown 0.70) is taken in the same frames at every node of
+      the quadratic elements, the shown lumen only at their corner nodes;
+      away from the outlets the summary's peak is 0.70 m/s. The label and
+      README now say so. The shown fields remain linear.
+    - The summary table gave the heart's stroke volume (left ventricle
+      volume range) and the simulated last beat's under one name, and
+      listed the segmented branches as "branches" although the geometry can
+      drop a small one from the flow. The heart's rows now start with
+      "heart" (sample: heart 28.47 mL, simulated 28.14 mL) and the row is
+      "segmented branches"; the outlet flow shares list the flow's outlets.
+    - Loading results now logs a note when time steps did not converge (for
+      the sample's FSI summary: "3 fluid-wall coupling"). Checked by the
+      self-test and on that summary.
+    - Not changed: a CT under a parent transform is simulated untransformed
+      (Apply says so); the stroke volume of a ventricle whose volume
+      rebounds during ejection; the 3D flow step's process not exiting,
+      whose cause is still not known.
   - Still to check:
     - Whether the FSI's unconverged coupling steps matter.
     - 1D and FSI results in the GUI, and the heart's timing against the flow
-      by eye (ejection while the ventricle contracts), unless covered by
-      that report.
+      by eye (ejection while the ventricle contracts).
     - On 2026-12-17, the 3D flow step's process stopped exiting once its
       outputs were written, four times in a row, once with the committed
       worker. It printed VTK's leak report and then waited with a single
