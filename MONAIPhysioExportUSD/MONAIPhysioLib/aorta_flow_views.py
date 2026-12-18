@@ -14,9 +14,11 @@ simulated beat, one file of each kind per frame:
 - All: the root inlet's center, outward normal and equivalent radius
   (``inlet``), where Slicer places the default streamline seed region.
 - All: the frame times from the first frame (``times_s``) and the first
-  frame's simulated time (``start_s``). Simulated time runs on the inflow's
-  time axis, whose zero is heart stage 0, so Slicer shows each frame with the
-  heart stage of phase ((start_s + t) / beat) mod 1.
+  frame's simulated time (``start_s``). The workflows start their simulated
+  time in the middle of the heart's filling, at ``inflow_start_s`` on the
+  inflow's time axis, whose zero is heart stage 0 (the worker adds it to
+  views.json). So Slicer shows each frame with the heart stage of phase
+  ((inflow_start_s + start_s + t) / beat) mod 1.
 - All: ``velocity_fNNN.mha``, an ITK displacement field on a regular grid over
   the lumen: the distance (mm) blood moves in one frame interval, velocity x
   interval, zero outside the lumen. For 1D it is the section-mean velocity

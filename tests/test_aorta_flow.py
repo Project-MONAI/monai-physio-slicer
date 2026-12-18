@@ -207,6 +207,30 @@ class LabelAndInflowTests(unittest.TestCase):
         self.assertTrue(np.all(flow[np.roll(volume, -1) >= volume] == 0.0))
         self.assertAlmostEqual(flow.sum() * inflow["interval_s"] * 1e6, 31.5, places=1)
 
+    def test_flow_frames_match_the_heart_phase(self) -> None:
+        """The flow workflows evaluate the inflow at simulated time +
+        inflow_start_s, so that sum is the time on the heartbeat's axis."""
+        import numpy as np
+        from monai_physio import ProcessFlowBoundaries
+        from monai_physio.aorta import AortaFlowParameters
+
+        inflow = worker.lv_inflow_series(reference_lv_volumes(50), 60.0)
+        start_s = worker.inflow_start_s(inflow)
+        # The simulation starts in the filling before the ejection, which
+        # here wraps from the end of the series.
+        self.assertLess(start_s, 0.0)
+        self.assertGreater(start_s, -0.5)
+        series, interval_s = np.asarray(inflow["inflow_m3_s"]), inflow["interval_s"]
+        simulated = np.arange(0.0, 1.0, 0.005)
+        flow = ProcessFlowBoundaries.inlet_flow(
+            simulated + start_s, series, interval_s,
+            AortaFlowParameters().inflow_smoothing_s,
+        )[0]
+        peak_phase = (start_s + simulated[np.argmax(flow)]) % 1.0
+        # At the peak inflow the heart is in the fastest interval of its
+        # ejection, not near its smallest volume.
+        self.assertEqual(int(peak_phase / interval_s), int(np.argmax(series)))
+
     def test_inflow_step_warps_the_left_ventricle(self) -> None:
         import itk
         import numpy as np
@@ -468,6 +492,10 @@ class FlowStepTests(unittest.TestCase):
         frames = json.loads(layout.views_json.read_text())
         summary = json.loads((layout.flow / "summary.json").read_text())
         self.assertEqual(len(frames["centerline"]), 33)
+        self.assertAlmostEqual(
+            frames["inflow_start_s"],
+            worker.inflow_start_s(json.loads(layout.inflow_json.read_text())),
+        )
         # The root inlet lies at the low-x leg's bottom (z near 10), facing down.
         self.assertLess(frames["inlet"]["normal"][2], -0.9)
         self.assertGreater(frames["inlet"]["radius_mm"], 3.0)

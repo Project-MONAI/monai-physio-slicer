@@ -495,9 +495,9 @@ class MONAIPhysioAortaFlowLogic(ScriptedLoadableModuleLogic):
         self.streamline_table: Any = None
         # The fastest speed in any frame of the loaded results (m/s): the
         # lumen's speed (3D, FSI) or the centerline's |velocity| (1D). The
-        # simulation's own peak over all its time steps (summary
-        # peak_speed_m_s; None without it) can be higher, as the frames only
-        # sample the last beat.
+        # simulation's own peak in the same frames (summary peak_speed_m_s;
+        # None without it) can be higher: it is taken at every node of the
+        # quadratic elements, the shown lumen only at their corner nodes.
         self.peak_speed = 0.0
         self.simulated_peak_speed: Optional[float] = None
         # The contour speeds (m/s) last set by style_contours.
@@ -784,13 +784,44 @@ class MONAIPhysioAortaFlowLogic(ScriptedLoadableModuleLogic):
             yield model
 
     @staticmethod
+    def convergence_note(summary: dict[str, Any]) -> Optional[str]:
+        """A note for the user when time steps of the simulation did not
+        converge (the summary's unconverged_steps of the flow solve and
+        unconverged_coupling_steps of the FSI's fluid-wall coupling); None
+        when all converged."""
+        counts = [
+            f"{int(summary[key])} {what}"
+            for key, what in (
+                ("unconverged_steps", "flow solve"),
+                ("unconverged_coupling_steps", "fluid-wall coupling"),
+            )
+            if summary.get(key)
+        ]
+        if not counts:
+            return None
+        return (
+            "Some time steps of the simulation did not converge ("
+            + ", ".join(counts)
+            + "); the shown flow may be inaccurate near them. See the "
+            "'Aortic flow summary' table."
+        )
+
+    @staticmethod
     def flow_start_s(flow: dict[str, Any]) -> Optional[float]:
-        """Simulated time (s) of the first flow frame: views.json's start_s,
-        or for 3D and FSI views written before it was recorded, the first
-        frame time the workflow saved (time.npz beside the slicer folder).
-        None when neither is available."""
+        """Time (s) of the first flow frame on the heartbeat's time axis,
+        whose zero is heart stage 0: the frame's simulated time plus the
+        time at which the simulation started on that axis (inflow_start_s;
+        the flow workflows start in the middle of the heart's filling).
+
+        The simulated time is views.json's start_s, or for 3D and FSI views
+        written before it was recorded, the first frame time the workflow
+        saved (time.npz beside the slicer folder). None when either time is
+        not available."""
+        if "inflow_start_s" not in flow:
+            return None
+        offset = float(flow["inflow_start_s"])
         if "start_s" in flow:
-            return float(flow["start_s"])
+            return offset + float(flow["start_s"])
         import numpy as np
 
         paths = flow.get("lumen") or flow.get("velocity") or []
@@ -798,7 +829,7 @@ class MONAIPhysioAortaFlowLogic(ScriptedLoadableModuleLogic):
         if saved is None or not saved.is_file():
             return None
         with np.load(saved) as times:
-            return float(times["frame_times_s"][0])
+            return offset + float(times["frame_times_s"][0])
 
     @staticmethod
     def heart_stage_indices(
@@ -806,8 +837,8 @@ class MONAIPhysioAortaFlowLogic(ScriptedLoadableModuleLogic):
     ) -> list[int]:
         """For each flow frame, the heart stage nearest its phase of the
         heartbeat, ((start_s + t) / beat_s) mod 1. Stages are fractions of the
-        heartbeat; the flow's simulated time runs on the inflow's time axis,
-        whose zero is heart stage 0."""
+        heartbeat; start_s is the first frame's time on the heartbeat's time
+        axis, whose zero is heart stage 0 (flow_start_s)."""
         import numpy as np
 
         stage = np.asarray(stages, dtype=np.float64)
@@ -852,6 +883,9 @@ class MONAIPhysioAortaFlowLogic(ScriptedLoadableModuleLogic):
         self.contour_speeds = []
         simulated = result.get("summary", {}).get("peak_speed_m_s")
         self.simulated_peak_speed = float(simulated) if simulated is not None else None
+        note = self.convergence_note(result.get("summary", {}))
+        if note:
+            self.messages.append(note)
 
         heart, flow = result["heart"], result["flow"]
         times = [f"{t:.3f}" for t in flow["times_s"]]
@@ -1063,8 +1097,16 @@ class MONAIPhysioAortaFlowLogic(ScriptedLoadableModuleLogic):
     def summary_rows(result: dict[str, Any]) -> list[tuple[str, str]]:
         """(quantity, value) rows: the inflow, then the flow summary."""
         rows = [("model", str(result["model"]))]
-        rows.append(("branches", ", ".join(result["aorta"].get("branches", [])) or "none"))
-        for key, value in [*result["inflow"].items(), *result["summary"].items()]:
+        # The branches of the segmentation; the flow's outlets are those of
+        # outlet_flow_shares (the geometry can drop a branch too small to open).
+        rows.append((
+            "segmented branches",
+            ", ".join(result["aorta"].get("branches", [])) or "none",
+        ))
+        # The inflow's quantities come from the heart's LV volume curve, the
+        # summary's of the same names from the simulated last beat.
+        heart = [(f"heart {key}", value) for key, value in result["inflow"].items()]
+        for key, value in [*heart, *result["summary"].items()]:
             if isinstance(value, dict):
                 rows += [(f"{key} {k}", f"{v:.4g}") for k, v in value.items()]
             elif isinstance(value, float):
@@ -1311,8 +1353,9 @@ class MONAIPhysioAortaFlowWidget(ScriptedLoadableModuleWidget):
         simulated = self.logic.simulated_peak_speed
         if simulated is not None and round(simulated, 2) != round(self.logic.peak_speed, 2):
             text += (
-                f" The simulation's peak, over every time step of all beats, "
-                f"is {simulated:.2f} m/s; the frames sample the last beat."
+                f" The simulation's peak in the same frames is "
+                f"{simulated:.2f} m/s: it counts every node of its elements, "
+                f"the shown lumen only their corner nodes."
             )
         return text
 
@@ -1945,9 +1988,9 @@ class MONAIPhysioAortaFlowTest(ScriptedLoadableModuleTest):
 
         result = {
             "model": "3d",
-            # A 1 s heartbeat; the flow frames (start_s 2.24) fall at phases
-            # 0.24, nearest stage 0 (radius 1), and 0.27, nearest stage 0.5
-            # (radius 2).
+            # A 1 s heartbeat; the flow frames (simulated from 2.54 s, which
+            # started at -0.3 s of the heartbeat) fall at phases 0.24, nearest
+            # stage 0 (radius 1), and 0.27, nearest stage 0.5 (radius 2).
             "heart": {"stages": [0.0, 0.5], "frames_per_second": 2.0,
                       "surfaces": hearts},
             "inflow": {"stroke_volume_ml": 31.5, "ejection_fraction": 0.44},
@@ -1955,7 +1998,7 @@ class MONAIPhysioAortaFlowTest(ScriptedLoadableModuleTest):
             "flow": {"times_s": [0.0, 0.03], "frame_interval_s": 0.03,
                      "lumen": [lumen, fast_lumen], "streamlines": [lines, lines],
                      "velocity": [velocity, velocity], "inlet": inlet,
-                     "start_s": 2.24},
+                     "start_s": 2.54, "inflow_start_s": -0.3},
             "summary": {"root_systolic_mmhg": 111.2, "peak_speed_m_s": 0.9,
                         "outlet_flow_shares": {"bct": 0.2, "distal": 0.8}},
         }
@@ -2007,9 +2050,15 @@ class MONAIPhysioAortaFlowTest(ScriptedLoadableModuleTest):
             )
             # Views written before start_s: the first time the workflow saved.
             np.savez(folder / "time.npz", frame_times_s=np.array([3.5, 3.53]))
-            older = {"lumen": [str(folder / "slicer" / "lumen_f000.vtu")]}
-            self.assertAlmostEqual(logic.flow_start_s(older), 3.5)
-            self.assertIsNone(logic.flow_start_s({"lumen": [str(folder / "x" / "y" / "z")]}))
+            older = {"lumen": [str(folder / "slicer" / "lumen_f000.vtu")],
+                     "inflow_start_s": -0.5}
+            self.assertAlmostEqual(logic.flow_start_s(older), 3.0)
+            self.assertIsNone(logic.flow_start_s(
+                {"lumen": [str(folder / "x" / "y" / "z")], "inflow_start_s": -0.5}
+            ))
+            # Without the simulation's start on the heartbeat's time axis the
+            # heart cannot be matched to the flow.
+            self.assertIsNone(logic.flow_start_s({"start_s": 2.0}))
             proxy = browser.GetProxyNode(sequence)
             ras = np.array([-14.0, -24.0, 34.0])  # LPS (14, 24, 34), inside
             moved = np.array(proxy.GetTransformToParent().TransformPoint(*ras))
@@ -2030,7 +2079,15 @@ class MONAIPhysioAortaFlowTest(ScriptedLoadableModuleTest):
             )
             rows = dict(logic.summary_rows(result))
             self.assertEqual(rows["outlet_flow_shares bct"], "0.2")
-            self.assertEqual(rows["branches"], "BCT")
+            self.assertEqual(rows["segmented branches"], "BCT")
+            self.assertIsNone(logic.convergence_note({"unconverged_steps": 0}))
+            self.assertIn(
+                "3 fluid-wall coupling",
+                logic.convergence_note(
+                    {"unconverged_steps": 0, "unconverged_coupling_steps": 3}
+                ),
+            )
+            self.assertEqual(rows["heart stroke_volume_ml"], "31.5")
             self._check_streamlines(logic.streamlines)
             # Showing another frame traces again, from the lumen (3D) or from
             # the velocity field (1D).

@@ -294,6 +294,20 @@ def lv_inflow_series(volumes_ml: Any, heart_rate_bpm: float) -> dict[str, Any]:
     }
 
 
+def inflow_start_s(inflow: dict[str, Any]) -> float:
+    """Time (s) on the inflow's time axis, whose zero is heart stage 0, at
+    which the flow workflows start their simulated time: the middle of the
+    filling before the first ejection, so usually negative. Slicer adds it to
+    the simulated time to show each flow frame with the heart at that moment
+    of the heartbeat."""
+    import numpy as np
+    from monai_physio.aorta import AortaProcessFlow
+
+    return float(AortaProcessFlow.beat_start_s(
+        np.asarray(inflow["inflow_m3_s"]), float(inflow["interval_s"])
+    ))
+
+
 def run_inflow(args: argparse.Namespace, layout: Layout) -> None:
     """LV volume over the heartbeat, through the heart step's motion.
 
@@ -544,6 +558,7 @@ def run_flow(args: argparse.Namespace, layout: Layout) -> None:
         )
     frames["inlet"] = views.inlet(result["geometry"]["ports"]["root"])
     frames["frame_interval_s"] = FRAME_INTERVAL_S
+    frames["inflow_start_s"] = inflow_start_s(inflow)
     frames["files"] = {k: str(v) for k, v in saved.items()}
     layout.views_json.write_text(json.dumps(frames), encoding="utf-8")
     progress(100, "Flow simulated")
@@ -578,6 +593,9 @@ def collect_result(layout: Layout, model: str) -> dict[str, Any]:
     aorta = json.loads(layout.aorta_json.read_text(encoding="utf-8"))
     flow = json.loads(layout.views_json.read_text(encoding="utf-8"))
     summary = json.loads((layout.flow / "summary.json").read_text(encoding="utf-8"))
+    if "inflow_start_s" not in flow:
+        # Views of a reused flow step written before it was recorded.
+        flow["inflow_start_s"] = inflow_start_s(inflow)
     return {
         "model": model,
         "heart": {

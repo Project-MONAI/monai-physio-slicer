@@ -422,11 +422,16 @@ Each frame holds:
 
 - **Heart surfaces** at that moment of the heartbeat: the computed heart stage
   nearest the frame's phase (with 10 frames per heartbeat, within 0.05 of a
-  beat). The flow's simulated time runs on the inflow's time axis, whose zero
-  is heart stage 0. Results written before the worker recorded the beat's
-  start time (`start_s` in `views.json`) use the first time saved in the flow
-  folder's `time.npz` (3D and FSI); without it the heart starts at its first
-  stage and the log says so. The heart is colored by how far its surface has
+  beat). The flow simulations start their simulated time in the middle of
+  the heart's filling, not at heart stage 0, so the worker records that
+  start on the heartbeat's time axis (`inflow_start_s` in `views.json`,
+  -0.29 s for the sample CT) and the module adds it to each frame's simulated
+  time: the aorta's peak flow then plays while the ventricle empties. For
+  reused results written before it was recorded, the worker computes it from
+  the inflow. Results written before the worker recorded the shown beat's
+  start time (`start_s`) use the first time saved in the flow folder's
+  `time.npz` (3D and FSI); without it the heart starts at its first stage
+  and the log says so. The heart is colored by how far its surface has
   moved from the reference heart (`DeformationMagnitude`, mm), white for still
   to magenta for the largest motion of all the shown stages (Slicer's
   CoolTint3 table), a hue the flow's colors do not use.
@@ -444,9 +449,11 @@ Each frame holds:
     (m/s), by default 0.05 and 1.0 (about a healthy aorta's peak systolic
     speed), in steps of 0.01 m/s. **Use peak** sets the maximum to the
     fastest speed in any frame of the loaded results, rounded up to 0.01 m/s;
-    the section also shows the simulation's own peak from its summary, which
-    can be higher because the frames sample only the last beat every 0.03 s
-    (sample CT: 0.70 m/s over the frames, 0.77 m/s simulated). The lumen,
+    the section also shows the simulation's own peak in the same frames from
+    its summary, which can be higher because it counts every node of the
+    simulation's quadratic elements while the shown lumen, streamlines and
+    arrows use only their corner nodes (sample CT: 0.70 m/s shown, 0.77 m/s
+    simulated, the difference lying near the outlets). The lumen,
     the arrows and the contours take the same colors over that range from
     the module's table, **Aorta speed scale**: dark blue for slow, then
     blue, cyan, green, yellow, orange and red, to dark red for fast, so
@@ -504,7 +511,14 @@ Each frame holds:
 
 **Aorta labels** (the segmentation) and an **Aortic flow summary** table (the
 inflow, the simulated root pressures, outlet flow shares and peak velocity)
-load too.
+load too. In the table, rows starting with "heart" come from the heart's left
+ventricle volume curve (its stroke volume is the volume range), and the rows
+of the same names without it from the simulated last beat. "segmented
+branches" lists the arch branches found in the segmentation; the flow's
+outlets are those of the outlet flow shares, which can be fewer when a branch
+is too small for the geometry to open. When time steps of the simulation did
+not converge (for FSI, the fluid-wall coupling), the log says so when the
+results load.
 
 These are the tutorials' educational models: rigid or simple elastic walls,
 Newtonian blood, outlet resistances and compliances assumed and calibrated to
