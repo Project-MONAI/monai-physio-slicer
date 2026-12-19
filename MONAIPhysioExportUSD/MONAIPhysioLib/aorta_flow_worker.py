@@ -45,6 +45,8 @@ import json
 import logging
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -80,6 +82,14 @@ FRAME_INTERVAL_S = 0.03
 # Format of the flow step's Slicer views (views.json); a change reruns the
 # flow step of a reused folder. 2: views.json records the root inlet.
 VIEWS_VERSION = 2
+# The line a step's child process prints once the step has written all its
+# outputs, and how long the parent then waits for that process to exit. A
+# finished process has at times not exited: the 3D flow step's waited for a
+# click on VTK's leak report (worker_main now has VTK print it), and a
+# respiratory worker once took 17 minutes. The run then goes on without it.
+# A step's process normally exits within seconds.
+STEP_DONE = "STEP DONE"
+EXIT_GRACE_S = 60.0
 
 # Stages of the heartbeat whose LV volume gives the inflow: Tutorial 13's
 # labelmaps give 100 frames over three beats, about 33 per beat; 50 is the
@@ -572,18 +582,82 @@ STEP_FUNCTIONS = {
 # ───────────────────────────── Orchestration ───────────────────────────────
 
 
-def run_step_in_child(step: str, argv: list[str]) -> None:
-    """Run one step in a child process whose output reaches the module."""
+def wait_for_step(
+    command: list[str], step: str, exit_grace_s: float = EXIT_GRACE_S,
+) -> None:
+    """Run a step's child process, passing its output on, until it exits or,
+    once it has printed STEP_DONE, has not exited within exit_grace_s.
+
+    The step's outputs are complete when STEP_DONE is printed, so a process
+    that then does not exit is stopped if it can be and otherwise left
+    behind, with a note: the run does not wait for it. Its output goes
+    through a pipe of this process, not the module's, so a process left
+    behind does not keep the module waiting for its output to close.
+
+    Raises RuntimeError when the process exits with an error.
+    """
     sys.stdout.flush()
-    code = subprocess.call(
-        [sys.executable, "-u", str(Path(__file__).resolve()), *argv,
-         "--step", step, "--progress-range", *(str(v) for v in PROGRESS[step])],
-        stdin=subprocess.DEVNULL,
+    child = subprocess.Popen(
+        command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
     )
+    done = threading.Event()
+    output = getattr(sys.stdout, "buffer", None)
+
+    def relay() -> None:
+        for line in child.stdout:  # type: ignore[union-attr]
+            if line.strip() == STEP_DONE.encode():
+                done.set()
+            elif output is not None:
+                output.write(line)
+                output.flush()
+            else:  # a text-only stdout, as when a test captures it
+                sys.stdout.write(line.decode(errors="replace"))
+
+    reader = threading.Thread(target=relay, daemon=True)
+    reader.start()
+    done_at = None
+    while True:
+        try:
+            code = child.wait(timeout=0.2)
+            break
+        except subprocess.TimeoutExpired:
+            pass
+        if done.is_set() and done_at is None:
+            done_at = time.monotonic()
+        if done_at is not None and time.monotonic() - done_at > exit_grace_s:
+            code = None
+            break
+    if code is None:
+        try:
+            child.kill()
+            child.wait(timeout=5.0)
+            stopped = True
+        except (OSError, subprocess.TimeoutExpired):
+            stopped = False
+        print(
+            f"Note: the {step} step finished, but its process ({child.pid}) had "
+            f"not exited after {exit_grace_s:.0f} s"
+            + ("; it was stopped." if stopped else
+               " and could not be stopped. It may hold GPU memory until it "
+               "exits or the computer restarts."),
+            flush=True,
+        )
+        return
+    reader.join(timeout=5.0)
     if code != 0:
         raise RuntimeError(
             f"The {step} step failed (exit code {code}); see the messages above."
         )
+
+
+def run_step_in_child(step: str, argv: list[str]) -> None:
+    """Run one step in a child process whose output reaches the module."""
+    wait_for_step(
+        [sys.executable, "-u", str(Path(__file__).resolve()), *argv,
+         "--step", step, "--progress-range", *(str(v) for v in PROGRESS[step])],
+        step,
+    )
 
 
 def collect_result(layout: Layout, model: str) -> dict[str, Any]:
@@ -655,6 +729,7 @@ def main(argv: Optional[list[str]] = None) -> None:
             set_progress_range(*args.progress_range)
         exit_with_parent()
         STEP_FUNCTIONS[args.step](args, layout)
+        print(STEP_DONE, flush=True)
         return
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
