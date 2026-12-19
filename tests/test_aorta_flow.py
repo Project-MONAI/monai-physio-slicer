@@ -110,9 +110,60 @@ class SchedulingTests(unittest.TestCase):
                 )
             # Without --reuse every step runs.
             self.assertEqual(self.run_main(base[:-1]), list(worker.STEPS))
+
             # A changed CT reruns everything.
             image.write_bytes(b"another ct")
             self.assertEqual(self.run_main(base), list(worker.STEPS))
+    def step_process(self, code: str, grace_s: float = 1.0) -> tuple[str, float]:
+        """Run code as a step's child process: its passed-on output and the
+        seconds wait_for_step took."""
+        import time
+
+        out = io.StringIO()
+        start = time.monotonic()
+        with contextlib.redirect_stdout(out):
+            worker.wait_for_step([sys.executable, "-u", "-c", code], "flow", grace_s)
+        return out.getvalue(), time.monotonic() - start
+
+    def test_a_finished_step_does_not_wait_for_its_process(self) -> None:
+        done = f"print('written', flush=True); print({worker.STEP_DONE!r}, flush=True)"
+        # A process that exits: its output is passed on, without the marker.
+        out, _ = self.step_process(done)
+        self.assertEqual(out.split(), ["written"])
+        # One that finishes its step but does not exit is stopped after the
+        # grace period.
+        out, seconds = self.step_process(done + "; import time; time.sleep(120)")
+        self.assertIn("finished, but its process", out)
+        self.assertIn("it was stopped", out)
+        self.assertLess(seconds, 30.0)
+        # One that cannot be stopped is left behind.
+        import subprocess
+
+        left: list[subprocess.Popen] = []
+
+        def no_kill(process: subprocess.Popen) -> None:
+            left.append(process)
+            raise PermissionError("access denied")
+
+        with patch.object(subprocess.Popen, "kill", no_kill):
+            out, seconds = self.step_process(done + "; import time; time.sleep(120)")
+        self.assertIn("could not be stopped", out)
+        self.assertLess(seconds, 30.0)
+        for process in left:
+            process.terminate()
+            process.wait(timeout=10.0)
+            process.stdout.close()
+        # A failure, also after the step finished, is an error; a process
+        # still working is waited for beyond the grace period.
+        with self.assertRaisesRegex(RuntimeError, "exit code 3"):
+            self.step_process("import sys; sys.exit(3)")
+        with self.assertRaisesRegex(RuntimeError, "exit code 4"):
+            self.step_process(done + "; import sys; sys.exit(4)")
+        out, seconds = self.step_process(
+            "import time; time.sleep(3); print('late', flush=True)", grace_s=0.5
+        )
+        self.assertEqual(out.split(), ["late"])
+        self.assertGreater(seconds, 2.5)
 
     def test_separate_aorta_segmenter_does_not_follow_the_heart(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

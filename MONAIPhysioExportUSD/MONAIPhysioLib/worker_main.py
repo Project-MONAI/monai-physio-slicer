@@ -9,6 +9,11 @@ import sys
 import traceback
 from collections.abc import Callable
 
+# The environment variable with which VTK on Windows prints its report of
+# objects alive at exit (vtkDebugLeaks) to the error output instead of
+# showing it in a message box.
+LEAK_REPORT_TO_OUTPUT = "DASHBOARD_TEST_FROM_CTEST"
+
 
 def stop_joblib_workers() -> None:
     """Stop joblib's worker processes, as normal interpreter exit would.
@@ -40,7 +45,14 @@ def run_worker(main: Callable[[], None]) -> None:
     The error and the frames it references are released and garbage is
     collected, so their VTK objects are deleted: Slicer's VTK reports objects
     still alive at exit in a "vtkDebugLeaks has detected LEAKS!" dialog.
+
+    That dialog waits for a click, in a worker that has no one watching: the
+    process then never exits, and the module shows the run as busy (seen
+    with the 3D aortic flow step, which leaves one VTK array alive). So VTK
+    is told to print the report instead (LEAK_REPORT_TO_OUTPUT), in this
+    process and those it starts.
     """
+    os.environ.setdefault(LEAK_REPORT_TO_OUTPUT, "1")
     code = 0
     try:
         main()
