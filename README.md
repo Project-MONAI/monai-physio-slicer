@@ -22,8 +22,10 @@ modules, all in Slicer's **Simulation** category:
 
 ![Respiratory simulation of the sample chest CT (release 2026.11.1 module panel)](docs/images/simulation.png)
 
-**Status:** experimental. See [validation status](docs/VALIDATION.md) for the
-Slicer releases, platforms and GPUs it has been tested on.
+**Status:** experimental. Tested on Windows 11 with an NVIDIA GPU: USD export
+and respiratory simulation in Slicer 5.10, 5.12 and 5.13 Preview; cardiac and
+combined simulation and aortic flow in Slicer 5.13 Preview only, checked by
+eye. macOS and Linux are untested beyond the modules' self-tests.
 **License:** Apache License 2.0; see [LICENSE.txt](LICENSE.txt) and
 [NOTICE.txt](NOTICE.txt) for retained Slicer-template attribution.
 NV-Segment-CTMR, which the simulations download, has its own non-commercial
@@ -39,7 +41,7 @@ TotalSegmentator academic license (see below).
 | Slicer | 5.10 or newer (Python 3.12) | same | same | same |
 | PyTorch | installed by setup (CPU build is enough) | CUDA build | CUDA build | CUDA 12 or 13 build (NVIDIA publishes cuDSS only for those) |
 | Other packages | | | | scikit-image, netgen-mesher and NVIDIA cuDSS, installed by **Set up aortic flow...** |
-| GPU | not needed | CUDA GPU | CUDA GPU with 16 GB or more (about 15 GB used in [validation](docs/VALIDATION.md)) | as the cardiac simulation for 1D and 3D rigid wall (peaks of 23 and 17 GB in [validation](docs/VALIDATION.md)); the FSI model peaked at 59 GB |
+| GPU | not needed | CUDA GPU | CUDA GPU with 16 GB or more (about 15 GB used when tested) | as the cardiac simulation for 1D and 3D rigid wall (peaks of 23 and 17 GB when tested); the FSI model peaked at 59 GB |
 | System memory | | | about 40 GB free, RAM plus page file, for a 512x512 chest CT (respiratory peak 37 GB, cardiac 24 GB; the combined simulation runs the two fits one after the other) | as the cardiac simulation |
 | Disk | several GB for the Python packages | same | plus about 1.4 GB of network weights, and, for a 4D-CT, disk space for every frame (tutorial 13 measured about 0.4 GB each for its chest CT) | plus netgen-mesher and cuDSS (several hundred MB) |
 
@@ -580,8 +582,8 @@ end to end in an installed Slicer: setup, self-tests, export of the sample
 models, a respiratory simulation of the sample CT and, in its `aorta` phase,
 the aortic flow setup and an aortic flow of the sample CT. The cardiac and
 combined simulations are not covered by it. It installs packages and
-downloads data, so use a Slicer you can restore; see
-[VALIDATION.md](docs/VALIDATION.md).
+downloads data, so use a Slicer you can restore. Its docstring gives the
+phases and the command.
 
 For an optional build/package check using a matching Slicer development build:
 
@@ -599,10 +601,8 @@ MONAI-Physio release: release `2026.12.0` requires exactly MONAI-Physio
 2026.12.0, because MONAI-Physio's API can change between releases. Each
 release is tagged with its bare version (`2026.12.0`). The Slicer catalog builds `main` for Slicer Preview, and the
 `5.12` and `5.10` branches for those Slicer Stable releases. See
-[Submit to Slicer's Extensions Catalog](docs/SLICER_SUBMISSION.md) for the
-release steps and catalog entries, and
-[GitHub repositories](docs/PUBLISH_GITHUB.md) for the fork-and-pull-request
-flow.
+[Publish and submit to Slicer's Extensions Catalog](docs/SLICER_SUBMISSION.md)
+for the fork-and-pull-request flow, the release steps and the catalog entries.
 
 The repository is named `monai-physio-slicer`, not `Slicer...` as Slicer
 suggests, because it lives in the Project-MONAI GitHub organization among many
