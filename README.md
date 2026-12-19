@@ -2,8 +2,8 @@
 
 **MONAIPhysio** is a 3D Slicer extension for simulating physiological motion
 and connecting Slicer to NVIDIA Omniverse, built on
-[MONAI-Physio](https://github.com/Project-MONAI/monai-physio). It holds two
-modules, both in Slicer's **Simulation** category:
+[MONAI-Physio](https://github.com/Project-MONAI/monai-physio). It holds three
+modules, all in Slicer's **Simulation** category:
 
 - **MONAI Physio USD Export** writes Slicer surface models, or tetrahedral or
   hexahedral volume meshes made from them, to an OpenUSD file, keeping
@@ -12,13 +12,20 @@ modules, both in Slicer's **Simulation** category:
   heartbeat of heart motion, or both together (the heart beating while the
   lungs breathe) from one chest CT, and loads the moving surfaces and the
   warped 4D-CT as Slicer sequences, with an animated USD for Omniverse.
+- **MONAI-Physio Aortic Flow** simulates the blood flow in the aorta of one
+  chest CT, driven by that CT's simulated heartbeat (1D, 3D rigid-wall or 3D
+  fluid-structure interaction), and loads the flow as sequences: the lumen or
+  centerline colored by velocity, streamlines, and the velocity field as a
+  transform the Transforms module can show.
 
 ![USD export of the sample models](docs/images/export-usd.png)
 
 ![Respiratory simulation of the sample chest CT (release 2026.11.1 module panel)](docs/images/simulation.png)
 
-**Status:** experimental. See [validation status](docs/VALIDATION.md) for the
-Slicer releases, platforms and GPUs it has been tested on.
+**Status:** experimental. Tested on Windows 11 with an NVIDIA GPU: USD export
+and respiratory simulation in Slicer 5.10, 5.12 and 5.13 Preview; cardiac and
+combined simulation and aortic flow in Slicer 5.13 Preview only, checked by
+eye. macOS and Linux are untested beyond the modules' self-tests.
 **License:** Apache License 2.0; see [LICENSE.txt](LICENSE.txt) and
 [NOTICE.txt](NOTICE.txt) for retained Slicer-template attribution.
 NV-Segment-CTMR, which the simulations download, has its own non-commercial
@@ -29,13 +36,14 @@ TotalSegmentator academic license (see below).
 
 ## Requirements
 
-| | USD Export: surface, hexahedra | USD Export: tetrahedra | Simulation (respiratory, cardiac, combined) |
-| --- | --- | --- | --- |
-| Slicer | 5.10 or newer (Python 3.12) | same | same |
-| PyTorch | installed by setup (CPU build is enough) | CUDA build | CUDA build |
-| GPU | not needed | CUDA GPU | CUDA GPU with 16 GB or more (about 15 GB used in [validation](docs/VALIDATION.md)) |
-| System memory | | | about 40 GB free, RAM plus page file, for a 512x512 chest CT (respiratory peak 37 GB, cardiac 24 GB; the combined simulation runs the two fits one after the other) |
-| Disk | several GB for the Python packages | same | plus about 1.4 GB of network weights, and, for a 4D-CT, disk space for every frame (tutorial 13 measured about 0.4 GB each for its chest CT) |
+| | USD Export: surface, hexahedra | USD Export: tetrahedra | Simulation (respiratory, cardiac, combined) | Aortic flow |
+| --- | --- | --- | --- | --- |
+| Slicer | 5.10 or newer (Python 3.12) | same | same | same |
+| PyTorch | installed by setup (CPU build is enough) | CUDA build | CUDA build | CUDA 12 or 13 build (NVIDIA publishes cuDSS only for those) |
+| Other packages | | | | scikit-image, netgen-mesher and NVIDIA cuDSS, installed by **Set up aortic flow...** |
+| GPU | not needed | CUDA GPU | CUDA GPU with 16 GB or more (about 15 GB used when tested) | as the cardiac simulation for 1D and 3D rigid wall (peaks of 23 and 17 GB when tested); the FSI model peaked at 59 GB |
+| System memory | | | about 40 GB free, RAM plus page file, for a 512x512 chest CT (respiratory peak 37 GB, cardiac 24 GB; the combined simulation runs the two fits one after the other) | as the cardiac simulation |
+| Disk | several GB for the Python packages | same | plus about 1.4 GB of network weights, and, for a 4D-CT, disk space for every frame (tutorial 13 measured about 0.4 GB each for its chest CT) | plus netgen-mesher and cuDSS (several hundred MB) |
 
 PyTorch is always installed, because MONAI-Physio depends on it (and on
 torch-geometric and Warp); setup also installs torch-scatter, which the
@@ -60,6 +68,8 @@ Downloads happen only on these actions:
 | First cardiac **Apply** (asks first) | Pretrained Duke heart-motion network and heart shape model into `~/.monai_physio/network_weights` | MONAI-Physio's GitHub release |
 | First **Apply** with the TotalSegmentator heart segmenter (asks first) | TotalSegmentator's models (`total`, `lung_vessels`, `body`, `heartchambers_highres` and `tissue_4_types`), about 2 GB, into `~/.totalsegmentator` | TotalSegmentator's download locations |
 | First combined **Apply** (asks first) | Both pretrained networks above | as above |
+| **Set up aortic flow...** (asks first) | MONAI-Physio's `aorta` extra (scikit-image, netgen-mesher: LGPL-2.1, bundles OpenCASCADE) and `nvidia-cudss-cu12` or `-cu13` | PyPI |
+| First aortic flow **Apply** (asks first) | The Duke heart-motion network, as the cardiac simulation; TotalSegmentator's models or NV-Segment-CTMR's weights, for the chosen segmenters | as above |
 | **Download sample models** / **Download sample** | Sample model scene (80 MB) / chest CT (89 MB), cached | this repository's `Data` release |
 
 The first setup and the first run of each simulation are therefore much slower
@@ -361,6 +371,164 @@ them. The heart beats independently of the breath.
 The combined simulation needs both pretrained networks (downloaded once, after
 asking) and the memory and GPU of the single simulations.
 
+## Aortic flow simulation
+
+**MONAI-Physio Aortic Flow** follows MONAI-Physio's cardiac tutorial 0 and
+[Tutorials 19-21](https://github.com/Project-MONAI/monai-physio/tree/main/tutorials)
+on the selected chest CT. One **Apply** runs four steps, each in its own
+process, writing into a subfolder of the output folder named after the CT:
+
+1. **Heart**: the cardiac simulation above (heart segmenter, **Frames per
+   heartbeat**, **Heart rate**), without the 4D-CT or USD.
+2. **Inflow**: the left ventricle of the heart segmentation is warped through
+   50 stages of the predicted heartbeat, as tutorial 13 warps its labelmap
+   (nearest-neighbor, with the cardiac simulation's motion confinement), and
+   its volume loss gives the aortic inflow
+   (`AortaProcessFlow.lv_volumes_ml` and `lv_inflow`, as in Tutorials 19-21).
+   The log reports the left ventricle's volume range, stroke volume, ejection
+   fraction and cardiac output. A heart segmentation without a left ventricle
+   (NV-Segment-CTMR on non-contrast CTs) stops the run.
+3. **Aorta**: the aorta and its arch branches (brachiocephalic trunk, left
+   common carotid and left subclavian arteries), each branch an outlet.
+   **Aorta segmenter** is TotalSegmentator's open `total` task by default (no
+   license; with the TotalSegmentator heart segmenter its labels are reused, as
+   that run already performs the `total` task) or NV-Segment-CTMR, the
+   segmenter of Tutorials 19-21. A branch that is not found has no outlet; the
+   log warns.
+4. **Flow**: the model chosen under **Flow**, with the tutorials' settings
+   (three beats; time step 5 ms for 3D and 2.5 ms for FSI; 2 mm elements; FSI
+   spacing 1.25 mm; frames every 0.03 s):
+   - **1D rigid wall** (Tutorial 19): section-averaged flow along the
+     centerline; minutes.
+   - **3D rigid wall** (Tutorial 20): Navier-Stokes in the lumen; needs cuDSS.
+   - **3D fluid-structure interaction** (Tutorial 21): an elastic wall; needs
+     cuDSS. About an hour, and a GPU with about 60 GB of memory, in
+     validation.
+
+   **Systolic** and **Diastolic pressure** (default 112/78 mmHg, the
+   tutorials' example patient) are the patient's cuff pressures, inputs: the
+   outlets are calibrated so the simulated root pressure matches them. They
+   are not results. The tutorials' files (`fields.npz`, `summary.json`, the
+   plots and meshes) are written to `flow_<model>/`.
+
+With **Reuse completed steps** (on by default) a step is skipped when its
+inputs (the CT's SHA-256, its settings, the MONAI-Physio version) are those
+recorded in `steps.json` and its outputs exist, unless a step it reads reran.
+Changing only the flow model or the pressures therefore reruns only the flow.
+
+Results load as one sequence browser, **Aortic flow**, that covers the last
+simulated beat in seconds and starts playing in a loop at real-time rate (the
+Sequences toolbar pauses it; on the test machine the 3D result played at
+about 0.35 times real time, retracing the seeded streamlines every frame).
+Each frame holds:
+
+- **Heart surfaces** at that moment of the heartbeat: the computed heart stage
+  nearest the frame's phase (with 10 frames per heartbeat, within 0.05 of a
+  beat). The flow simulations start their simulated time in the middle of
+  the heart's filling, not at heart stage 0, so the worker records that
+  start on the heartbeat's time axis (`inflow_start_s` in `views.json`,
+  -0.29 s for the sample CT) and the module adds it to each frame's simulated
+  time: the aorta's peak flow then plays while the ventricle empties. For
+  reused results written before it was recorded, the worker computes it from
+  the inflow. Results written before the worker recorded the shown beat's
+  start time (`start_s`) use the first time saved in the flow folder's
+  `time.npz` (3D and FSI); without it the heart starts at its first stage
+  and the log says so. The heart is colored by how far its surface has
+  moved from the reference heart (`DeformationMagnitude`, mm), white for still
+  to magenta for the largest motion of all the shown stages (Slicer's
+  CoolTint3 table), a hue the flow's colors do not use.
+- 3D and FSI: **Aorta lumen**, the lumen mesh colored by speed (for FSI it moves
+  with the wall), and **Aorta streamlines**, instantaneous streamlines of each
+  frame's velocity, seeded on the aortic root.
+- 1D: **Aorta centerline**, a tube of the lumen's equivalent radius colored by
+  the section-mean velocity, and the static **Aorta lumen surface**.
+- **Aorta velocity**: a transform sequence whose displacement is how far blood
+  moves in one frame interval (velocity x 0.03 s). For 1D it is the
+  section-mean velocity along the centerline, in the trunk only. It has two
+  displays, both limited to the lumen: arrows (**Aorta velocity arrows**,
+  shown) and contours (**Aorta velocity contours**, hidden).
+  - The module's **Speed range** section sets one minimum and maximum speed
+    (m/s), by default 0.05 and 1.0 (about a healthy aorta's peak systolic
+    speed), in steps of 0.01 m/s. **Use peak** sets the maximum to the
+    fastest speed in any frame of the loaded results, rounded up to 0.01 m/s;
+    the section also shows the simulation's own peak in the same frames from
+    its summary, which can be higher because it counts every node of the
+    simulation's quadratic elements while the shown lumen, streamlines and
+    arrows use only their corner nodes (sample CT: 0.70 m/s shown, 0.77 m/s
+    simulated, the difference lying near the outlets). The lumen,
+    the arrows and the contours take the same colors over that range from
+    the module's table, **Aorta speed scale**: dark blue for slow, then
+    blue, cyan, green, yellow, orange and red, to dark red for fast, so
+    speeds a tenth of the range apart differ in hue; speeds outside the
+    range take the end colors. The streamlines span the same range with a
+    scale of their own, **Aorta streamline scale**: black for slow, then
+    red and yellow, to white for fast, so they stand apart from the arrows
+    where both are shown. Loading results sets the maximum to their peak speed. The
+    arrows and contours use a color node, **Aorta speed colors**, that maps
+    each displacement in one frame interval to the color of its speed; the
+    module reapplies it whenever it changes the arrows or contours, because
+    showing a transform display makes Slicer give it its own default colors.
+    The colors always span the range, and only geometry within it is drawn:
+    arrows outside it are not drawn, the seeded streamlines are cut where
+    their speed leaves it (each part kept within it), and the contours lie
+    within it; so for example the slow flow near the wall can be hidden, or
+    one band of speeds shown in full color. The lumen stays whole as the
+    vessel's outline (its surface is the wall, where blood is still). The minimum is at least 0.01 m/s: still grid points
+    outside the lumen would otherwise draw as lines. The 1D centerline keeps
+    its own range of the signed section-mean velocity.
+  - The **Arrows** section shows or hides the arrows and sets their spacing,
+    length scale (percent of the distance moved in one frame interval) and
+    diameter (default 1.5 mm; thicker arrows reach through the wall and hide
+    the contours). The Transforms module edits the same arrows and has their
+    other options.
+  - The **Contours** section shows or hides surfaces (3D views) where blood
+    moves at a number of speeds (default 3, at most 10) that divide the speed
+    range evenly, and sets their resolution and opacity; the speeds outlined
+    are listed at the bottom of the section (by default 0.29, 0.53 and 0.76
+    m/s). A speed well below the peak gives a surface just inside the wall that
+    hides the faster core.
+  - Each section can also draw its display in the slice views. The slice
+    views are centered on the aortic root and the labels drawn as outlines.
+    Axial slices cut the flow across, so its in-plane arrows are short
+    there; the sagittal and coronal slices show it lengthwise.
+- **Streamline seeds**, **Streamline seed ball** and **Aorta streamlines from
+  seeds**: one point, the center of a ball whose radius is half the root's
+  equivalent radius and whose near surface lies 3 mm inside the aortic root
+  along the flow. Seeds fill the ball on a grid along the CT's axes through
+  the point; seeds that fall outside the lumen start no line. The streamlines
+  are traced forward from the seeds through the shown frame's velocity: the
+  lumen mesh's (3D and FSI) or the section-mean field's (1D). Drag the point in
+  the 3D or slice views to move the ball (it cannot be deleted or added to);
+  the ball shows as a translucent sphere, and as a circle in the slice views,
+  and the lines follow it and the shown frame. The module's **Streamlines**
+  section shows or hides them (hidden lines are not traced) and sets the
+  ball's radius (0 seeds one line at the point), the seed spacing (default
+  3 mm: about 80 lines in the sample CT's 7.4 mm ball, retraced at about 11
+  frames per second during playback; 1.5 mm gives about 480 lines and about 4
+  frames per second), the maximum length of a line and the radius of the tube
+  drawn around it (0 draws lines), and **Reset seeds** puts the ball back at
+  its first place and size. For 3D and FSI these lines replace the fixed
+  **Aorta streamlines** from the whole root inlet, which stay loaded but
+  hidden.
+
+**Aorta labels** (the segmentation) and an **Aortic flow summary** table (the
+inflow, the simulated root pressures, outlet flow shares and peak velocity)
+load too. In the table, rows starting with "heart" come from the heart's left
+ventricle volume curve (its stroke volume is the volume range), and the rows
+of the same names without it from the simulated last beat. "segmented
+branches" lists the arch branches found in the segmentation; the flow's
+outlets are those of the outlet flow shares, which can be fewer when a branch
+is too small for the geometry to open. When time steps of the simulation did
+not converge (for FSI, the fluid-wall coupling), the log says so when the
+results load.
+
+These are the tutorials' educational models: rigid or simple elastic walls,
+Newtonian blood, outlet resistances and compliances assumed and calibrated to
+the input pressures, and no convergence study of the 3D meshes or time steps.
+The heart model's left ventricle comes from a shape model fitted to the CT, so
+its stroke volume can differ from the patient's. The results are not for
+clinical use.
+
 ## What is preserved
 
 | Slicer property | USD result |
@@ -401,18 +569,21 @@ from MONAIPhysioExportUSD import MONAIPhysioExportUSDTest
 MONAIPhysioExportUSDTest().runTest()
 from MONAIPhysioSimulation import MONAIPhysioSimulationTest
 MONAIPhysioSimulationTest().runTest()
+from MONAIPhysioAortaFlow import MONAIPhysioAortaFlowTest
+MONAIPhysioAortaFlowTest().runTest()
 ```
 
 They create and remove their own nodes, and do not download data or clear
 your scene. Slicer's extension factory runs them, with Slicer's generic module
 tests, on Windows, macOS and Linux every night.
 
-[`tools/slicer_validation.py`](tools/slicer_validation.py) runs both modules
+[`tools/slicer_validation.py`](tools/slicer_validation.py) runs the modules
 end to end in an installed Slicer: setup, self-tests, export of the sample
-models and a respiratory simulation of the sample CT. The cardiac and combined
-simulations are not covered by it. It installs packages and
-downloads data, so use a Slicer you can restore; see
-[VALIDATION.md](docs/VALIDATION.md).
+models, a respiratory simulation of the sample CT and, in its `aorta` phase,
+the aortic flow setup and an aortic flow of the sample CT. The cardiac and
+combined simulations are not covered by it. It installs packages and
+downloads data, so use a Slicer you can restore. Its docstring gives the
+phases and the command.
 
 For an optional build/package check using a matching Slicer development build:
 
@@ -430,10 +601,8 @@ MONAI-Physio release: release `2026.12.0` requires exactly MONAI-Physio
 2026.12.0, because MONAI-Physio's API can change between releases. Each
 release is tagged with its bare version (`2026.12.0`). The Slicer catalog builds `main` for Slicer Preview, and the
 `5.12` and `5.10` branches for those Slicer Stable releases. See
-[Submit to Slicer's Extensions Catalog](docs/SLICER_SUBMISSION.md) for the
-release steps and catalog entries, and
-[GitHub repositories](docs/PUBLISH_GITHUB.md) for the fork-and-pull-request
-flow.
+[Publish and submit to Slicer's Extensions Catalog](docs/SLICER_SUBMISSION.md)
+for the fork-and-pull-request flow, the release steps and the catalog entries.
 
 The repository is named `monai-physio-slicer`, not `Slicer...` as Slicer
 suggests, because it lives in the Project-MONAI GitHub organization among many

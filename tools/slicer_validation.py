@@ -1,28 +1,33 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Validate both MONAI-Physio modules end to end inside a real 3D Slicer.
+"""Validate the MONAI-Physio modules end to end inside a real 3D Slicer.
 
 Drives the modules through their own widgets, as a user would, and writes a
 results JSON. Run it in three Slicer sessions, each started with the module
 paths and a phase selected through environment variables:
 
-    set MONAI_PHYSIO_VALIDATION_PHASE=setup   (then test, then cpu)
+    set MONAI_PHYSIO_VALIDATION_PHASE=setup   (then test, cpu, aorta)
     set MONAI_PHYSIO_VALIDATION_OUTPUT=C:\\path\\to\\results
     Slicer.exe --no-splash --disable-settings ^
         --additional-module-paths <repo>\\MONAIPhysioExportUSD ^
-        <repo>\\MONAIPhysioSimulation ^
+        <repo>\\MONAIPhysioSimulation <repo>\\MONAIPhysioAortaFlow ^
         --python-script <repo>\\tools\\slicer_validation.py
 
 Phases:
     setup  "Set up MONAI-Physio in Slicer..." with the PyTorch build in
            MONAI_PHYSIO_VALIDATION_TORCH (default 2.14.1+cu132), answering
            yes to its confirmations. Installs into Slicer's Python.
-    test   Module registration, both self-tests, USD export of the sample
+    test   Module registration, the self-tests, USD export of the sample
            models (surface and tetrahedra), and a respiratory simulation of
            the sample CT with the animated USD and the 4D-CT. Needs a CUDA
            GPU and downloads the sample data and network weights.
     cpu    Start Slicer with CUDA_VISIBLE_DEVICES=-1: surface and hexahedra
            export must succeed and tetrahedra export must fail with a
            reported error.
+    aorta  "Set up aortic flow..." (installs into Slicer's Python), then the
+           aortic flow of the sample CT with the default segmenters and the
+           model in MONAI_PHYSIO_VALIDATION_FLOW_MODEL (default 1d). Needs a
+           CUDA GPU and a TotalSegmentator academic license already set
+           (configuration or MONAI_PHYSIO_TOTALSEGMENTATOR_LICENSE).
 
 Not a unit test: it installs packages and downloads data. Use it on a Slicer
 installation you can restore, and run it with --disable-settings so the
@@ -53,9 +58,10 @@ OUTPUT = Path(os.environ.get(
     "MONAI_PHYSIO_VALIDATION_OUTPUT", Path.home() / "monai-physio-validation"
 ))
 TORCH_BUILD = os.environ.get("MONAI_PHYSIO_VALIDATION_TORCH", "2.14.1+cu132")
+FLOW_MODEL = os.environ.get("MONAI_PHYSIO_VALIDATION_FLOW_MODEL", "1d")
 WORKER_TIMEOUT_S = 3 * 60 * 60
 
-MODULES = ("MONAIPhysioExportUSD", "MONAIPhysioSimulation")
+MODULES = ("MONAIPhysioExportUSD", "MONAIPhysioSimulation", "MONAIPhysioAortaFlow")
 CATEGORY = "Simulation"
 
 
@@ -503,11 +509,141 @@ def phase_cpu(validation: Validation) -> None:
     validation.check("USD export without GPU: tetrahedra reports failure", tetrahedra)
 
 
+# ---------------------------------------------------------------- aorta
+
+
+def phase_aorta(validation: Validation) -> None:
+    validation.info["before"] = environment_info()
+
+    def setup() -> str:
+        from MONAIPhysioLib.runtime import flow_dependency_problem
+
+        widget = module_widget("MONAIPhysioAortaFlow")
+        widget._setup_flow()
+        log = widget.helper.log.toPlainText()
+        (validation.output / "flow-setup-log.txt").write_text(log, encoding="utf-8")
+        problem = flow_dependency_problem()
+        if problem:
+            raise RuntimeError(problem)
+        return "flow packages present"
+
+    validation.check("aortic flow setup through the module", setup)
+    validation.info["after"] = environment_info()
+    validation.check(
+        "MONAIPhysioAortaFlow self-test",
+        lambda: run_self_test("MONAIPhysioAortaFlow"),
+    )
+    validation.check(f"aortic flow {FLOW_MODEL}", lambda: aortic_flow(validation))
+    validation.check(
+        "screenshot: aortic flow",
+        lambda: screenshot(
+            validation, f"aortic-flow-{FLOW_MODEL}",
+            slicer.vtkMRMLLayoutNode.SlicerLayoutFourUpView,
+        ),
+    )
+
+
+def aortic_flow(validation: Validation) -> dict[str, Any]:
+    widget = module_widget("MONAIPhysioAortaFlow")
+    widget._download_sample()
+    if widget.volume.currentNode() is None:
+        raise RuntimeError("sample CT did not load")
+    widget.model_buttons[FLOW_MODEL].checked = True
+    widget.output.text = str(validation.output / "aorta")
+    widget.reuse.checked = True
+
+    baseline = nvidia_smi("memory.used")
+    peak = {"mib": int(baseline) if baseline else 0}
+
+    def sample() -> None:
+        used = nvidia_smi("memory.used")
+        if used:
+            peak["mib"] = max(peak["mib"], int(used))
+
+    timer = qt.QTimer()
+    timer.timeout.connect(sample)
+    timer.start(2000)
+    start = time.time()
+    try:
+        success = run_helper(widget.helper, widget._run)
+    finally:
+        timer.stop()
+    log = widget.helper.log.toPlainText()
+    (validation.output / f"aortic-flow-{FLOW_MODEL}-log.txt").write_text(
+        log, encoding="utf-8"
+    )
+    if not success or widget.output_dir is None:
+        raise RuntimeError("simulation failed; see the aortic flow log")
+    result = json.loads((widget.output_dir / "result.json").read_text(encoding="utf-8"))
+    sequences = [
+        n.GetName() for n in slicer.util.getNodesByClass("vtkMRMLSequenceNode")
+    ]
+    if "Aorta velocity" not in sequences:
+        raise RuntimeError(f"no velocity sequence: {sequences}")
+    return {
+        **seeded_streamlines(widget),
+        "minutes": round((time.time() - start) / 60, 1),
+        "branches": result["aorta"].get("branches"),
+        "inflow": result["inflow"],
+        "summary": result["summary"],
+        "flow_frames": len(result["flow"]["velocity"]),
+        "sequences": sequences,
+        "gpu_memory_baseline_mib": int(baseline) if baseline else None,
+        "gpu_memory_peak_mib": peak["mib"],
+    }
+
+
+def seeded_streamlines(widget: Any) -> dict[str, Any]:
+    """Trace the seeded streamlines of every flow frame: each frame must give
+    lines that leave the seed ball downstream (along the root inlet's flow)."""
+    import numpy as np
+    from vtk.util import numpy_support
+
+    streamlines = widget.logic.streamlines
+    if streamlines is None:
+        raise RuntimeError("no seed ball or seeded streamlines were created")
+    sequence = next(
+        n for n in slicer.util.getNodesByClass("vtkMRMLSequenceNode")
+        if n.GetName() == "Aorta velocity"
+    )
+    browser = slicer.modules.sequences.logic().GetFirstBrowserNodeForSequenceNode(sequence)
+    streamlines.configure(tube_radius_mm=0.0)
+    # The inflow runs against the inlet's outward normal (LPS to RAS: x, y negate).
+    axis = np.array([1.0, 1.0, -1.0]) * np.asarray(widget.inlet["normal"], dtype=float)
+    axis /= np.linalg.norm(axis)
+    center = streamlines.center_point()
+    lines, reach, seconds = [], [], []
+    for item in range(sequence.GetNumberOfDataNodes()):
+        browser.SetSelectedItemNumber(item)
+        start = time.perf_counter()
+        streamlines.update()
+        seconds.append(time.perf_counter() - start)
+        lines.append(streamlines.line_count)
+        mesh = streamlines.output.GetPolyData()
+        points = (
+            numpy_support.vtk_to_numpy(mesh.GetPoints().GetData())
+            if mesh is not None and mesh.GetNumberOfPoints() else np.zeros((1, 3))
+        )
+        reach.append(float(((points - center) @ axis).max()) - streamlines.radius_mm)
+    streamlines.configure(tube_radius_mm=widget.tube_radius.value)
+    if min(lines) == 0 or min(reach) <= 0.0:
+        raise RuntimeError(f"a frame gave no downstream streamlines: {lines}, {reach}")
+    return {
+        "seeds": streamlines.seed_count,
+        "streamlines_per_frame": [min(lines), max(lines)],
+        "streamline_reach_mm": [round(min(reach), 1), round(max(reach), 1)],
+        "trace_seconds": [round(min(seconds), 3), round(max(seconds), 3)],
+    }
+
+
 def main() -> None:
     validation = Validation(OUTPUT, PHASE)
     patch_dialogs(validation)
     validation.log(f"phase {PHASE}, output {validation.output}")
-    phases = {"setup": phase_setup, "test": phase_test, "cpu": phase_cpu}
+    phases = {
+        "setup": phase_setup, "test": phase_test, "cpu": phase_cpu,
+        "aorta": phase_aorta,
+    }
     try:
         phases[PHASE](validation)
     except Exception:

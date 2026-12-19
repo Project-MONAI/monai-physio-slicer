@@ -321,6 +321,114 @@ def install_monai_physio(
     install([*base, *requirements_of("antspyx", unpin=("numpy", "scipy"))])
 
 
+# MONAI-Physio's extras the aortic flow needs: "aorta" (scikit-image) includes
+# "netgen" (netgen-mesher, which meshes the lumen and wall).
+FLOW_EXTRAS = ("aorta", "netgen")
+
+
+def extra_requirements(distribution: str, extras: tuple[str, ...]) -> list[str]:
+    """Requirements an installed distribution adds for the given extras.
+
+    The distribution's own extras (e.g. monai-physio[netgen] inside [aorta])
+    are left out: list every extra needed instead.
+    """
+    from packaging.requirements import Requirement
+
+    importlib.invalidate_caches()
+    own = distribution.lower().replace("_", "-")
+    result = []
+    for text in importlib.metadata.requires(distribution) or []:
+        requirement = Requirement(text)
+        if requirement.marker is None or requirement.name.lower() == own:
+            continue
+        if any(requirement.marker.evaluate({"extra": e}) for e in extras):
+            result.append(text.split(";")[0].strip())
+    return result
+
+
+def cuda_major(torch_build: Optional[str]) -> Optional[str]:
+    """CUDA major version of a PyTorch build label (2.14.1+cu132 -> 13), or None."""
+    backend = (torch_build or "").partition("+")[2]
+    if not backend.startswith("cu") or len(backend) < 4:
+        return None
+    return backend[2:-1]
+
+
+def flow_dependency_problem(needs_cudss: bool = True) -> Optional[str]:
+    """Why the aortic flow cannot run with the installed packages, or None.
+
+    Checks package metadata only, so nothing that loads PyTorch is imported.
+    cuDSS may also be given by the CUDSS_LIBRARY environment variable, as
+    MONAI-Physio's WarpCuDssFactor reads it.
+    """
+    import os
+
+    missing = []
+    for name in ("scikit-image", "netgen-mesher"):
+        try:
+            importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            missing.append(name)
+    if needs_cudss and not os.environ.get("CUDSS_LIBRARY"):
+        found = False
+        for name in ("nvidia-cudss-cu12", "nvidia-cudss-cu13"):
+            try:
+                importlib.metadata.version(name)
+                found = True
+            except importlib.metadata.PackageNotFoundError:
+                pass
+        if not found:
+            missing.append("NVIDIA cuDSS")
+    if not missing:
+        return None
+    return (
+        f"The aortic flow needs {', '.join(missing)}. Click 'Set up aortic "
+        "flow...' to install them."
+    )
+
+
+def ensure_flow_dependencies(log: Callable[[str], Any] = print) -> bool:
+    """Install the aortic flow's packages into Slicer's Python, on user action.
+
+    These are MONAI-Physio's aorta extra (scikit-image and netgen-mesher, which
+    is LGPL-2.1 and bundles OpenCASCADE) and NVIDIA cuDSS for the installed
+    PyTorch's CUDA version, under the same constraints as MONAI-Physio's setup,
+    so PyTorch, NumPy and VTK are kept. Returns False when nothing was done.
+    """
+    import slicer
+
+    if slicer.app.testingEnabled():
+        return False
+    problem = monai_physio_problem()
+    if problem:
+        raise RuntimeError(problem)
+    major = cuda_major(installed_torch())
+    if major not in ("12", "13"):
+        raise RuntimeError(
+            f"PyTorch {installed_torch() or '(not installed)'} is not a CUDA 12 "
+            "or 13 build, and NVIDIA publishes cuDSS only for those. Pick a CUDA "
+            "PyTorch build and run 'Set up MONAI-Physio in Slicer...' first."
+        )
+    packages = [
+        *extra_requirements("monai-physio", FLOW_EXTRAS), f"nvidia-cudss-cu{major}",
+    ]
+    constraints = bundled_constraints()
+    with tempfile.TemporaryDirectory(prefix="slicer-physio-flow-setup-") as work:
+        path = Path(work) / "constraints.txt"
+        path.write_text("\n".join(constraints) + "\n", encoding="utf-8")
+        if not slicer.util.confirmYesNoDisplay(
+            "Install the aortic flow packages into Slicer's Python: "
+            + ", ".join(packages)
+            + "? netgen-mesher (LGPL-2.1) bundles OpenCASCADE and is a large "
+            "download. Existing numerical package versions will be constrained.",
+            windowTitle="MONAI-Physio aortic flow setup",
+        ):
+            return False
+        log(f"Installing {', '.join(packages)}...")
+        slicer.util.pip_install(["-c", str(path), *packages])
+    return True
+
+
 def ensure_native_dependencies(
     torch_build: Optional[str] = None, log: Callable[[str], Any] = print
 ) -> bool:
