@@ -4,9 +4,10 @@
 from __future__ import annotations
 
 import re
+import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import qt
 import slicer
@@ -15,9 +16,11 @@ from slicer.ScriptedLoadableModule import ScriptedLoadableModuleLogic
 from MONAIPhysioLib.snapshot import capture_model
 from MONAIPhysioLib.runtime import (
     ensure_native_dependencies,
+    ensure_view_dependencies,
     installed_torch,
     monai_physio_problem,
     python_slicer,
+    start_viewer,
     torch_choices,
 )
 
@@ -119,6 +122,11 @@ class MONAIPhysioHelper:
         self._notify_timer = qt.QTimer()
         self._notify_timer.setSingleShot(True)
         self._notify_timer.timeout.connect(self._notify_finished)
+        # Viewers opened from this module: (process, its log file, USD file).
+        self.viewers: list[tuple[subprocess.Popen[bytes], Path, Path]] = []
+        self._viewer_timer = qt.QTimer()
+        self._viewer_timer.setInterval(1000)
+        self._viewer_timer.timeout.connect(self._check_viewers)
 
     def build_header(self, layout: Any, with_models: bool = True) -> None:
         """PyTorch choice and setup button first, a large gap, then the
@@ -225,6 +233,82 @@ class MONAIPhysioHelper:
         self.apply_button.toolTip = "Run the module"
         row.addWidget(self.apply_button)
         self.add_action_button(self.apply_button)
+
+    def build_viewer_row(
+        self, form: Any, written: Callable[[], Optional[Path]]
+    ) -> None:
+        """Add buttons that open the USD file written() names, or a chosen one."""
+        self._written_usd = written
+        self.view_button = qt.QPushButton("View USD")
+        self.view_button.toolTip = (
+            "Open the written USD file in MONAI-Physio's viewer, in a window of "
+            "its own. The viewer shows the file again when it is rewritten. The "
+            "first use asks to install the viewer's packages."
+        )
+        self.view_button.clicked.connect(self._view_written)
+        self.view_other_button = qt.QPushButton("View another file...")
+        self.view_other_button.toolTip = "Choose a USD file and open it in the viewer"
+        self.view_other_button.clicked.connect(self._view_other)
+        row = qt.QHBoxLayout()
+        row.addWidget(self.view_button)
+        row.addWidget(self.view_other_button)
+        row.addStretch(1)
+        form.addRow("Viewer", row)
+
+    def _view_written(self) -> None:
+        usd = self._written_usd()
+        if usd is None or not usd.is_file():
+            slicer.util.errorDisplay(
+                "No USD file has been written yet. Run the module with Apply "
+                "first, or use 'View another file...'."
+            )
+            return
+        self.view_usd(usd)
+
+    def _view_other(self) -> None:
+        usd = self._written_usd()
+        path = qt.QFileDialog.getOpenFileName(
+            slicer.util.mainWindow(), "View USD", str(usd.parent) if usd else "",
+            "USD (*.usd *.usda *.usdc)",
+        )
+        if path:
+            self.view_usd(Path(path))
+
+    def view_usd(self, usd: Path) -> None:
+        """Open a USD file in the viewer; a failed start is reported."""
+        try:
+            if not ensure_view_dependencies(self.log.appendPlainText):
+                return
+            with tempfile.NamedTemporaryFile(
+                prefix="monai-physio-view-", suffix=".log", delete=False
+            ) as output:
+                log = Path(output.name)
+                process = start_viewer(usd, output)
+        except Exception as exc:
+            self.log.appendPlainText(str(exc))
+            slicer.util.errorDisplay(f"The viewer could not be started: {exc}")
+            return
+        self.log.appendPlainText(
+            f"Opening {usd} in the viewer; its window can take half a minute."
+        )
+        self.viewers.append((process, log, usd))
+        self._viewer_timer.start()
+
+    def _check_viewers(self) -> None:
+        """Forget the viewers that were closed, and report those that failed."""
+        ended = [viewer for viewer in self.viewers if viewer[0].poll() is not None]
+        self.viewers = [viewer for viewer in self.viewers if viewer not in ended]
+        if not self.viewers:
+            self._viewer_timer.stop()
+        for process, log, usd in ended:
+            message = log.read_text(encoding="utf-8", errors="replace").strip()
+            log.unlink(missing_ok=True)
+            if process.returncode:
+                self.log.appendPlainText(message)
+                slicer.util.errorDisplay(
+                    f"The viewer of {usd} stopped with an error.",
+                    detailedText=message,
+                )
 
     def auto_run_option(self, key: str) -> bool:
         action = self.auto_run_actions.get(key)
@@ -448,6 +532,7 @@ class MONAIPhysioHelper:
         """Stop the worker before removing its snapshot files."""
         self.on_finished = None
         self._notify_timer.stop()
+        self._viewer_timer.stop()  # The viewers themselves stay open.
         process = self.process
         if process is not None:
             process.kill()

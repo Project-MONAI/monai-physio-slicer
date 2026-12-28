@@ -62,15 +62,17 @@ class MONAIPhysioExportUSD(ScriptedLoadableModule):
             "Export the visible surface models (or one model) to a USD file "
             "with MONAI-Physio, using Slicer's Python, as surfaces or as "
             "tetrahedra or hexahedra of a chosen size. Apply writes the file; "
-            "AutoRun re-writes it when parameters or models change. Open the "
-            "exported asset in your Omniverse application.\n\n"
+            "AutoRun re-writes it when parameters or models change. View USD opens "
+            "the file in MONAI-Physio's viewer; it can also be opened in an "
+            "Omniverse application.\n\n"
             "Requirements: surface and hexahedra export run on the CPU; "
             "tetrahedra need a CUDA GPU supported by the installed PyTorch.\n\n"
             "Downloads: 'Set up MONAI-Physio in Slicer...' asks first, then "
             "installs PyTorch (download.pytorch.org), torch-scatter "
             "(data.pyg.org or this extension's GitHub 'Data' release) and "
             "MONAI-Physio with its dependencies (PyPI) into Slicer's Python: "
-            "several GB, so the first setup takes a while. 'Download sample "
+            "several GB, so the first setup takes a while. The first 'View USD' "
+            "asks to install the viewer's packages (PyPI). 'Download sample "
             "models' fetches an 80 MB scene. Nothing else is downloaded or sent."
         )
         parent.acknowledgementText = "Built on MONAI-Physio, 3D Slicer and OpenUSD."
@@ -161,6 +163,7 @@ class MONAIPhysioExportUSDWidget(ScriptedLoadableModuleWidget):
         row.addWidget(self.output)
         row.addWidget(browse)
         form.addRow("Output USD file", row)
+        self.helper.build_viewer_row(form, self._target)
 
         self.helper.build_footer(self.layout, auto_run=True)
         self.helper.apply_button.toolTip = "Write the models to the output USD file"

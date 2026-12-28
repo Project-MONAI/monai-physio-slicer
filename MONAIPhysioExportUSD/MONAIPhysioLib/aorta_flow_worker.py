@@ -723,6 +723,7 @@ def collect_result(layout: Layout, model: str) -> dict[str, Any]:
         },
         "aorta": {"labelmap": str(layout.aorta_labelmap), **aorta},
         "flow": flow,
+        "usd": str(layout.flow_usd),
         "convergence": convergence(layout, float(summary["heart_rate_bpm"])),
         "summary": summary,
     }

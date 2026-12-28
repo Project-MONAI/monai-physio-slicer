@@ -8,6 +8,7 @@ modules, all in Slicer's **Simulation** category:
 - **MONAI Physio USD Export** writes Slicer surface models, or tetrahedral or
   hexahedral volume meshes made from them, to an OpenUSD file, keeping
   geometry, placement and appearance, and can rewrite it as the scene changes.
+  Its **View USD** button opens the file in MONAI-Physio's own viewer.
 - **MONAI-Physio Simulation** predicts one breathing cycle of lung motion, one
   heartbeat of heart motion, or both together (the heart beating while the
   lungs breathe) from one chest CT, and loads the moving surfaces and the
@@ -25,7 +26,9 @@ modules, all in Slicer's **Simulation** category:
 **Status:** experimental. Tested on Windows 11 with an NVIDIA GPU: USD export
 and respiratory simulation in Slicer 5.10, 5.12 and 5.13 Preview; cardiac and
 combined simulation and aortic flow in Slicer 5.13 Preview only, checked by
-eye. macOS and Linux are untested beyond the modules' self-tests.
+eye. The viewer button was tried in Slicer 5.13 Preview only, with the packages
+in a separate folder. macOS and Linux are untested beyond the modules'
+self-tests.
 **License:** Apache License 2.0; see [LICENSE.txt](LICENSE.txt) and
 [NOTICE.txt](NOTICE.txt) for retained Slicer-template attribution.
 NV-Segment-CTMR, which the simulations download, has its own non-commercial
@@ -71,6 +74,7 @@ Downloads happen only on these actions:
 | First combined **Apply** (asks first) | Both pretrained networks above | as above |
 | **Set up MONAI-Physio for Flow Simulation**, in the aortic flow module (asks first) | Everything **Set up MONAI-Physio in Slicer...** installs, plus MONAI-Physio's `aorta` extra (scikit-image, netgen-mesher: LGPL-2.1, bundles OpenCASCADE) and `nvidia-cudss-cu12` or `-cu13` | as above |
 | First aortic flow **Apply** (asks first) | The Duke heart-motion network, as the cardiac simulation; TotalSegmentator's models or NV-Segment-CTMR's weights, for the chosen segmenters | as above |
+| First **View USD** or **View another file...** (asks first) | The viewer's packages: Newton, pyglet and imgui-bundle | PyPI |
 | **Download sample models** / **Download sample** | Sample model scene (80 MB) / chest CT (89 MB), cached | this repository's `Data` release |
 
 The first setup and the first run of each simulation are therefore much slower
@@ -131,7 +135,8 @@ from this extension's
    **Output USD file**
    (`...` opens a save dialog at the last saved file). Click **Apply** to write
    it; with no file set, Apply asks for one first.
-4. Open the result in an Omniverse application, or add it as a USD reference.
+4. Click **View USD** to see the result in MONAI-Physio's viewer (below), open
+   it in an Omniverse application, or add it as a USD reference.
    Exported stages use meters and Y-up. When referencing into a stage with other
    units or axes, apply the corresponding scale/orientation at the reference.
 
@@ -201,6 +206,24 @@ only if no model can be meshed. Volume meshes take one color per model (Slicer's
 coloring is not carried over), and store the element size as
 `monai_physio:element_size_mm` custom data. The voxel grid of one model is
 limited to 30 million voxels.
+
+## Viewing USD files
+
+**View USD**, in each of the three modules, opens the USD file that the module
+wrote in MONAI-Physio's viewer; **View another file...** opens any other USD
+file. The viewer plays moving surfaces, colors them by displacement, speed,
+strain or the values in the file, shows flow as particles, streamlines or
+arrows, and cuts everything with a plane; see its
+[documentation](https://project-monai.github.io/monai-physio/viewing_usd.html).
+
+- The first use asks to install the viewer's packages into Slicer's Python.
+  They need the MONAI-Physio setup above, and a CUDA GPU at run time.
+- The viewer runs as its own process, with OpenGL rendering, and stays open
+  when Slicer closes. Its window can take about half a minute to appear.
+- When the file is written again, for example by **AutoRun**, the open viewer
+  shows the new content and keeps its time and camera.
+- If the viewer cannot start, a dialog says so and the module's log shows its
+  messages.
 
 ## Choosing the motion
 
@@ -417,7 +440,7 @@ process, writing into a subfolder of the output folder named after the CT:
    tutorials' example patient) are the patient's cuff pressures, inputs: the
    outlets are calibrated so the simulated root pressure matches them. They
    are not results. `flow_<model>/` holds the result as one OpenUSD file,
-   `aorta_flow.usd` (which `monai-physio-view` shows), `summary.json`, the time
+   `aorta_flow.usd` (which **View USD** shows), `summary.json`, the time
    series (`steps.npz`) and the plots.
 
 With **Reuse completed steps stored in output folder** (on by default) a step
