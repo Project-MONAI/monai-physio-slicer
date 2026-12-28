@@ -29,7 +29,6 @@ if _SIBLING.is_dir() and str(_SIBLING) not in sys.path:
 
 from MONAIPhysioLib.helper import MONAIPhysioHelper  # noqa: E402
 from MONAIPhysioLib.runtime import (  # noqa: E402
-    ensure_flow_dependencies,
     flow_dependency_problem,
     python_slicer,
 )
@@ -51,12 +50,25 @@ WORKER = "aorta_flow_worker.py"
 HEART_WEIGHTS = "physicsnemo_mgn_duke_heart_motion"
 # Slicer's GenericAnatomyColors heart color, if the color table is unavailable.
 HEART_COLOR = (206 / 255, 110 / 255, 84 / 255)
-# The flow models (aorta_flow_worker.MODELS): label and whether cuDSS is needed.
+# The flow models (aorta_flow_worker.MODELS): label with the time of a complete
+# Apply on the sample CT (NVIDIA RTX PRO 6000 Blackwell), and whether cuDSS is
+# needed.
 MODELS = (
-    ("1d", "1D rigid wall (Tutorial 19; minutes)", False),
-    ("3d", "3D rigid wall (Tutorial 20; needs NVIDIA cuDSS)", True),
-    ("fsi", ("3D fluid-structure interaction (Tutorial 21; about an hour; "
-             "about 60 GB of GPU memory; needs NVIDIA cuDSS)"), True),
+    ("1d", "1D rigid wall (about 9 minutes)", False),
+    ("3d", "3D rigid wall (about 10 minutes)", True),
+    ("fsi", "3D fluid-structure interaction (about 1 hour)", True),
+)
+MODEL_TOOLTIPS = {
+    "1d": "Section-averaged flow along the centerline.",
+    "3d": "Navier-Stokes flow in the lumen. Needs NVIDIA cuDSS, which setup installs.",
+    "fsi": (
+        "Navier-Stokes flow in a lumen with an elastic wall. Needs NVIDIA cuDSS, "
+        "which setup installs, and about 60 GB of GPU memory."
+    ),
+}
+RUNTIME_NOTE = (
+    " The time is a first Apply on the sample CT with an NVIDIA RTX PRO 6000 "
+    "GPU; other CTs and GPUs differ, and reused steps save time."
 )
 # The example patient of Tutorials 19-21 (aorta_flow_worker defaults).
 DEFAULT_HEART_RATE = 60.0
@@ -192,9 +204,9 @@ class MONAIPhysioAortaFlow(ScriptedLoadableModule):
             "Requirements: a CUDA GPU supported by the installed PyTorch with 16 GB "
             "or more of memory (about 60 GB for the fluid-structure "
             "interaction model), and about 40 GB of free system memory. 'Set up "
-            "MONAI-Physio in Slicer...' installs MONAI-Physio; 'Set up aortic "
-            "flow...' then installs scikit-image, netgen-mesher (LGPL-2.1, bundles "
-            "OpenCASCADE) and NVIDIA cuDSS, after asking.\n\n"
+            "MONAI-Physio for Flow Simulation' installs MONAI-Physio, "
+            "scikit-image, netgen-mesher (LGPL-2.1, bundles OpenCASCADE) and "
+            "NVIDIA cuDSS, after asking.\n\n"
             "Downloads: the pretrained heart-motion network (into "
             "~/.monai_physio/network_weights), the TotalSegmentator models (into "
             "~/.totalsegmentator) and NV-Segment-CTMR (about 870 MB) when used, "
@@ -813,23 +825,10 @@ class MONAIPhysioAortaFlowLogic(ScriptedLoadableModuleLogic):
         time at which the simulation started on that axis (inflow_start_s;
         the flow workflows start in the middle of the heart's filling).
 
-        The simulated time is views.json's start_s, or for 3D and FSI views
-        written before it was recorded, the first frame time the workflow
-        saved (time.npz beside the slicer folder). None when either time is
-        not available."""
-        if "inflow_start_s" not in flow:
+        None when either time is not available."""
+        if "inflow_start_s" not in flow or "start_s" not in flow:
             return None
-        offset = float(flow["inflow_start_s"])
-        if "start_s" in flow:
-            return offset + float(flow["start_s"])
-        import numpy as np
-
-        paths = flow.get("lumen") or flow.get("velocity") or []
-        saved = Path(paths[0]).parent.parent / "time.npz" if paths else None
-        if saved is None or not saved.is_file():
-            return None
-        with np.load(saved) as times:
-            return offset + float(times["frame_times_s"][0])
+        return float(flow["inflow_start_s"]) + float(flow["start_s"])
 
     @staticmethod
     def heart_stage_indices(
@@ -1140,17 +1139,14 @@ class MONAIPhysioAortaFlowWidget(ScriptedLoadableModuleWidget):
         self.output_dir: Optional[Path] = None
         self.heart_color = HEART_COLOR
         self.inlet: Optional[dict[str, Any]] = None
+        self.helper.flow_setup = True
         self.helper.build_header(self.layout, with_models=False)
-        flow_setup = qt.QPushButton("Set up aortic flow...")
-        flow_setup.toolTip = (
-            "Install the aortic flow's packages into Slicer's Python, after "
-            "asking: scikit-image, netgen-mesher (LGPL-2.1, bundles OpenCASCADE) "
-            "and NVIDIA cuDSS for the installed PyTorch's CUDA version. Run "
-            "'Set up MONAI-Physio in Slicer...' first."
+        self.helper.setup_button.toolTip = (
+            "Install into Slicer's Python, after asking: MONAI-Physio with the "
+            "PyTorch build chosen above, and the packages the flow simulation "
+            "adds (scikit-image, netgen-mesher (LGPL-2.1, bundles OpenCASCADE) "
+            "and NVIDIA cuDSS). Needs a CUDA 12 or 13 PyTorch build."
         )
-        flow_setup.clicked.connect(self._setup_flow)
-        self.layout.insertWidget(self.layout.indexOf(self.helper.setup_button) + 1, flow_setup)
-        self.helper.add_action_button(flow_setup)
 
         form = self.helper.section(self.layout, "Input")
         self.volume = slicer.qMRMLNodeComboBox()
@@ -1236,8 +1232,8 @@ class MONAIPhysioAortaFlowWidget(ScriptedLoadableModuleWidget):
             "left common carotid and left subclavian arteries), each branch an "
             "outlet of the flow. TotalSegmentator's open 'total' task needs no "
             "license; with the TotalSegmentator heart segmenter its labels are "
-            "reused instead of segmenting again. NV-Segment-CTMR is the segmenter "
-            "of Tutorials 19-21 (non-commercial research use)."
+            "reused instead of segmenting again. NV-Segment-CTMR is for "
+            "non-commercial research use."
         )
         form.addRow("Aorta segmenter", self.aorta_segmenter)
 
@@ -1247,6 +1243,7 @@ class MONAIPhysioAortaFlowWidget(ScriptedLoadableModuleWidget):
         for key, label, _ in MODELS:
             button = qt.QRadioButton(label)
             button.checked = key == saved_model
+            button.toolTip = MODEL_TOOLTIPS[key] + RUNTIME_NOTE
             form.addRow(button)
             self.model_buttons[key] = button
         if not any(b.checked for b in self.model_buttons.values()):
@@ -1636,16 +1633,6 @@ class MONAIPhysioAortaFlowWidget(ScriptedLoadableModuleWidget):
             "A license is already set; enter one to replace it"
             if totalsegmentator_license_set() else "aca_XXXXXXXXXXXXXX (required)"
         )
-
-    def _setup_flow(self) -> None:
-        if self.helper.process is not None:
-            return
-        try:
-            if ensure_flow_dependencies(self.helper.log.appendPlainText):
-                self.helper.log.appendPlainText("Aortic flow setup completed.")
-        except Exception as exc:
-            self.helper.log.appendPlainText(str(exc))
-            slicer.util.errorDisplay(f"Aortic flow setup did not complete: {exc}")
 
     def _download_sample(self) -> None:
         """Download (or reuse the cached) sample chest CT and select it."""
@@ -2048,14 +2035,6 @@ class MONAIPhysioAortaFlowTest(ScriptedLoadableModuleTest):
                 logic.heart_stage_indices([0.0, 0.25, 0.5, 0.75], [0.0, 0.1, 0.9], 0.95, 1.0),
                 [0, 0, 3],
             )
-            # Views written before start_s: the first time the workflow saved.
-            np.savez(folder / "time.npz", frame_times_s=np.array([3.5, 3.53]))
-            older = {"lumen": [str(folder / "slicer" / "lumen_f000.vtu")],
-                     "inflow_start_s": -0.5}
-            self.assertAlmostEqual(logic.flow_start_s(older), 3.0)
-            self.assertIsNone(logic.flow_start_s(
-                {"lumen": [str(folder / "x" / "y" / "z")], "inflow_start_s": -0.5}
-            ))
             # Without the simulation's start on the heartbeat's time axis the
             # heart cannot be matched to the flow.
             self.assertIsNone(logic.flow_start_s({"start_s": 2.0}))

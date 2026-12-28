@@ -111,6 +111,8 @@ class MONAIPhysioHelper:
         # "surface", or "tetrahedra"/"hexahedra" of resolution millimeters.
         self.mesh_type = "surface"
         self.resolution = 2.0
+        # Whether setup also installs the aortic flow's packages.
+        self.flow_setup = False
         self.done_message = "Done. Open or reference the USD asset in Omniverse."
         self._partial = ""  # incomplete last line of worker output
         self._finished_success = False
@@ -138,7 +140,10 @@ class MONAIPhysioHelper:
             if build != current:
                 self.torch_build.addItem(label, build)
         torch_row.addRow("PyTorch", self.torch_build)
-        self.setup_button = qt.QPushButton("Set up MONAI-Physio in Slicer...")
+        self.setup_button = qt.QPushButton(
+            "Set up MONAI-Physio for Flow Simulation" if self.flow_setup
+            else "Set up MONAI-Physio in Slicer..."
+        )
         self.setup_button.clicked.connect(self._setup_dependencies)
         layout.addWidget(self.setup_button)
         layout.addSpacing(60)
@@ -236,10 +241,12 @@ class MONAIPhysioHelper:
         build = self.torch_build.itemData(self.torch_build.currentIndex) or None
         changing = bool(build) and build != installed_torch()
         try:
-            if ensure_native_dependencies(build, self.log.appendPlainText):
+            if ensure_native_dependencies(
+                build, self.log.appendPlainText, flow=self.flow_setup
+            ):
                 self.log.appendPlainText(
-                    "Dependency setup completed. Restart Slicer before exporting "
-                    "if packages were installed or changed."
+                    "Dependency setup completed. Restart Slicer before running "
+                    "the module if packages were installed or changed."
                 )
                 if changing and slicer.util.confirmYesNoDisplay(
                     f"PyTorch {build} is installed. Restart Slicer now to use it?",

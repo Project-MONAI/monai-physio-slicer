@@ -18,7 +18,7 @@ Upstream branches and tags:
 | --- | --- |
 | `main` | Development. The Slicer Preview catalog entry builds it. |
 | `5.12`, `5.10` | What the Slicer 5.12 and 5.10 Stable entries build. Move them only to commits checked in that Slicer release. |
-| `<version>` tags | Releases, bare version (`2026.12.0`, no leading `v`). |
+| `<version>` tags | Releases, bare version (`2026.12.1`, no leading `v`). |
 | `Data` tag | Its GitHub release hosts the sample data and torch-scatter wheels. Keep it; the modules download from it. |
 
 ## Contribute a change

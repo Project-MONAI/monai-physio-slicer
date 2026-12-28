@@ -12,12 +12,12 @@ from typing import Any, Callable, Optional
 
 # Each extension release is tied to the one MONAI-Physio release it was
 # written and tested against; its API can change between releases.
-MONAI_PHYSIO_VERSION = "2026.12.0"
+MONAI_PHYSIO_VERSION = "2026.12.1"
 REQUIREMENT = f"monai-physio=={MONAI_PHYSIO_VERSION}"
 
 # First PyTorch that MONAI-Physio cannot use: 2.16 removed torch.jit.script,
-# which torch-geometric (2.8.1 and older) calls on import. MONAI-Physio's
-# releases after 2026.12.0 declare this limit themselves.
+# which torch-geometric (2.8.1 and older) calls on import. MONAI-Physio
+# declares this limit too; it is checked here before anything is installed.
 TORCH_LIMIT = "2.16"
 
 # PyTorch builds published on download.pytorch.org for CPython 3.12 (Windows
@@ -58,16 +58,28 @@ def monai_physio_problem() -> Optional[str]:
         version = importlib.metadata.version("monai-physio")
     except importlib.metadata.PackageNotFoundError:
         return (
-            "MONAI-Physio is not installed. Click 'Set up MONAI-Physio in "
-            "Slicer...' first."
+            "MONAI-Physio is not installed. Click the 'Set up MONAI-Physio' "
+            "button at the top of the module first."
         )
     if Version(version) != Version(MONAI_PHYSIO_VERSION):
         return (
             f"MONAI-Physio {version} is installed; these modules need "
-            f"{MONAI_PHYSIO_VERSION}. Click 'Set up MONAI-Physio in "
-            "Slicer...' to install it."
+            f"{MONAI_PHYSIO_VERSION}. Click the 'Set up MONAI-Physio' button at "
+            "the top of the module to install it."
         )
     return None
+
+
+def monai_physio_update() -> str:
+    """What setup does to an installed MONAI-Physio of another version, as a
+    sentence for its confirmation; empty when there is nothing to replace."""
+    try:
+        version = importlib.metadata.version("monai-physio")
+    except importlib.metadata.PackageNotFoundError:
+        return ""
+    if version == MONAI_PHYSIO_VERSION:
+        return ""
+    return f"MONAI-Physio {version} is updated to {MONAI_PHYSIO_VERSION}. "
 
 
 def installed_torch() -> Optional[str]:
@@ -277,7 +289,7 @@ def bundled_constraints() -> list[str]:
             raise RuntimeError(
                 f"PyTorch {version} is installed; MONAI-Physio needs a version "
                 f"below {TORCH_LIMIT}. Pick a build in the PyTorch menu and run "
-                "'Set up MONAI-Physio in Slicer...' again."
+                "setup again."
             )
         loaded_version = {
             "numpy": np.__version__,
@@ -399,60 +411,36 @@ def flow_dependency_problem(needs_cudss: bool = True) -> Optional[str]:
     if not missing:
         return None
     return (
-        f"The aortic flow needs {', '.join(missing)}. Click 'Set up aortic "
-        "flow...' to install them."
+        f"The aortic flow needs {', '.join(missing)}. Click 'Set up "
+        "MONAI-Physio for Flow Simulation' to install them."
     )
 
 
-def ensure_flow_dependencies(log: Callable[[str], Any] = print) -> bool:
-    """Install the aortic flow's packages into Slicer's Python, on user action.
+def flow_requirements(torch_build: Optional[str]) -> list[str]:
+    """Packages the aortic flow adds to an installed MONAI-Physio.
 
     These are MONAI-Physio's aorta extra (scikit-image and netgen-mesher, which
-    is LGPL-2.1 and bundles OpenCASCADE) and NVIDIA cuDSS for the installed
-    PyTorch's CUDA version, under the same constraints as MONAI-Physio's setup,
-    so PyTorch, NumPy and VTK are kept. Returns False when nothing was done.
+    is LGPL-2.1 and bundles OpenCASCADE) and NVIDIA cuDSS for the PyTorch
+    build's CUDA version.
     """
-    import slicer
-
-    if slicer.app.testingEnabled():
-        return False
-    problem = monai_physio_problem()
-    if problem:
-        raise RuntimeError(problem)
-    major = cuda_major(installed_torch())
-    if major not in ("12", "13"):
-        raise RuntimeError(
-            f"PyTorch {installed_torch() or '(not installed)'} is not a CUDA 12 "
-            "or 13 build, and NVIDIA publishes cuDSS only for those. Pick a CUDA "
-            "PyTorch build and run 'Set up MONAI-Physio in Slicer...' first."
-        )
-    packages = [
-        *extra_requirements("monai-physio", FLOW_EXTRAS), f"nvidia-cudss-cu{major}",
+    return [
+        *extra_requirements("monai-physio", FLOW_EXTRAS),
+        f"nvidia-cudss-cu{cuda_major(torch_build)}",
     ]
-    constraints = bundled_constraints()
-    with tempfile.TemporaryDirectory(prefix="slicer-physio-flow-setup-") as work:
-        path = Path(work) / "constraints.txt"
-        path.write_text("\n".join(constraints) + "\n", encoding="utf-8")
-        if not slicer.util.confirmYesNoDisplay(
-            "Install the aortic flow packages into Slicer's Python: "
-            + ", ".join(packages)
-            + "? netgen-mesher (LGPL-2.1) bundles OpenCASCADE and is a large "
-            "download. Existing numerical package versions will be constrained.",
-            windowTitle="MONAI-Physio aortic flow setup",
-        ):
-            return False
-        log(f"Installing {', '.join(packages)}...")
-        slicer.util.pip_install(["-c", str(path), *packages])
-    return True
 
 
 def ensure_native_dependencies(
-    torch_build: Optional[str] = None, log: Callable[[str], Any] = print
+    torch_build: Optional[str] = None,
+    log: Callable[[str], Any] = print,
+    flow: bool = False,
 ) -> bool:
     """Offer Slicer's standard dependency installation only on user action.
 
     torch_build, when it differs from the installed PyTorch, replaces PyTorch
     first (see install_torch); MONAI-Physio is then constrained to it.
+    flow also installs the aortic flow's packages (see flow_requirements) under
+    the same constraints; it needs a CUDA 12 or 13 PyTorch, which is checked
+    before anything is installed. Returns False when the user declines.
     No setup runs at import or module discovery. Tests never install packages.
     Dependency conflicts remain errors; protected constraints are not relaxed.
     """
@@ -460,6 +448,13 @@ def ensure_native_dependencies(
 
     if slicer.app.testingEnabled():
         return False
+    target = torch_build or installed_torch()
+    if flow and cuda_major(target) not in ("12", "13"):
+        raise RuntimeError(
+            f"PyTorch {target or '(not installed)'} is not a CUDA 12 or 13 "
+            "build, and NVIDIA publishes cuDSS only for those. Pick a CUDA build "
+            "in the PyTorch menu and run setup again."
+        )
     if torch_build and torch_build != installed_torch():
         if not slicer.util.confirmYesNoDisplay(
             f"Replace PyTorch {installed_torch() or '(not installed)'} with "
@@ -484,9 +479,18 @@ def ensure_native_dependencies(
         if not slicer.util.confirmYesNoDisplay(
             "Install MONAI-Physio and its dependencies into Slicer's Python? "
             "This includes the AI stack and can be a large installation. "
-            "Existing numerical package versions will be constrained.",
+            + monai_physio_update()
+            + (
+                "The flow simulation adds scikit-image, netgen-mesher (LGPL-2.1, "
+                "bundles OpenCASCADE) and NVIDIA cuDSS. " if flow else ""
+            )
+            + "Existing numerical package versions will be constrained.",
             windowTitle="MONAI Physio setup",
         ):
             return False
         install_monai_physio(path, slicer.util.pip_install)
+        if flow:
+            packages = flow_requirements(installed_torch())
+            log(f"Installing {', '.join(packages)}...")
+            slicer.util.pip_install(["-c", str(path), *packages])
     return True
