@@ -382,8 +382,9 @@ asking) and the memory and GPU of the single simulations.
 on the selected chest CT. One **Apply** runs four steps, each in its own
 process, writing into a subfolder of the output folder named after the CT:
 
-1. **Heart**: the cardiac simulation above (heart segmenter, **Frames per
-   heartbeat**, **Heart rate**), without the 4D-CT or USD.
+1. **Heart**: the cardiac simulation above, without the 4D-CT or USD. The
+   segmenter is chosen under **Heart Segmentation**; **Frames per heartbeat**
+   and **Heart rate** are under **Heart Motion Simulation**.
 2. **Inflow**: the left ventricle of the heart segmentation is warped through
    50 stages of the predicted heartbeat, as tutorial 13 warps its labelmap
    (nearest-neighbor, with the cardiac simulation's motion confinement), and
@@ -394,13 +395,13 @@ process, writing into a subfolder of the output folder named after the CT:
    (NV-Segment-CTMR on non-contrast CTs) stops the run.
 3. **Aorta**: the aorta and its arch branches (brachiocephalic trunk, left
    common carotid and left subclavian arteries), each branch an outlet.
-   **Aorta segmenter** is TotalSegmentator's open `total` task by default (no
-   license; with the TotalSegmentator heart segmenter its labels are reused, as
+   **Aorta segmenter**, under **Aorta Segmentation**, is TotalSegmentator's
+   open `total` task by default (no license; with the TotalSegmentator heart segmenter its labels are reused, as
    that run already performs the `total` task) or NV-Segment-CTMR, the
    segmenter of Tutorials 19-21. A branch that is not found has no outlet; the
    log warns.
-4. **Flow**: the model chosen under **Flow Simulation**, with the tutorials'
-   settings (three beats; time step 5 ms for 3D and 2.5 ms for FSI; 2 mm elements; FSI
+4. **Flow**: the model chosen under **Aorta Flow Simulation**, with the
+   tutorials' settings (three beats; time step 5 ms for 3D and 2.5 ms for FSI; 2 mm elements; FSI
    spacing 1.25 mm; frames every 0.03 s):
    - **1D rigid wall** (Tutorial 19): section-averaged flow along the
      centerline.
