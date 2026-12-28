@@ -41,7 +41,7 @@ TotalSegmentator academic license (see below).
 | Slicer | 5.10 or newer (Python 3.12) | same | same | same |
 | PyTorch | installed by setup (CPU build is enough) | CUDA build | CUDA build | CUDA 12 or 13 build (NVIDIA publishes cuDSS only for those) |
 | Other packages | | | | scikit-image, netgen-mesher and NVIDIA cuDSS, installed by **Set up MONAI-Physio for Flow Simulation** |
-| GPU | not needed | CUDA GPU | CUDA GPU with 16 GB or more (about 15 GB used when tested) | as the cardiac simulation for 1D and 3D rigid wall (peaks of 23 and 17 GB when tested); the FSI model peaked at 59 GB |
+| GPU | not needed | CUDA GPU | CUDA GPU with 16 GB or more (about 15 GB used when tested) | CUDA GPU with 16 GB or more for 1D and 3D rigid wall (13 GB used when tested), 32 GB for FSI (27 GB used) |
 | System memory | | | about 40 GB free, RAM plus page file, for a 512x512 chest CT (respiratory peak 37 GB, cardiac 24 GB; the combined simulation runs the two fits one after the other) | as the cardiac simulation |
 | Disk | several GB for the Python packages | same | plus about 1.4 GB of network weights, and, for a 4D-CT, disk space for every frame (tutorial 13 measured about 0.4 GB each for its chest CT) | plus netgen-mesher and cuDSS (several hundred MB) |
 
@@ -405,10 +405,11 @@ process, writing into a subfolder of the output folder named after the CT:
      centerline.
    - **3D rigid wall** (Tutorial 20): Navier-Stokes in the lumen; needs cuDSS.
    - **3D fluid-structure interaction** (Tutorial 21): an elastic wall; needs
-     cuDSS and a GPU with about 60 GB of memory.
+     cuDSS.
 
-   A first **Apply** on the sample CT took 9, 10 and 59 minutes on an NVIDIA
-   RTX PRO 6000 Blackwell Max-Q, 8.5 of them for the first three steps.
+   A first **Apply** on the sample CT took about 10, 12 and 60 minutes and at
+   most 13, 13 and 27 GB of GPU memory on an NVIDIA RTX PRO 6000 Blackwell
+   Max-Q; the first three steps take about 9 of the minutes and the 13 GB.
 
    **Systolic** and **Diastolic pressure** (default 112/78 mmHg, the
    tutorials' example patient) are the patient's cuff pressures, inputs: the

@@ -669,6 +669,38 @@ def run_step_in_child(step: str, argv: list[str]) -> None:
     )
 
 
+def convergence(layout: Layout, heart_rate_bpm: float) -> Optional[dict[str, Any]]:
+    """Time steps of the saved 3D or FSI flow that did not converge, or None
+    for the 1D model, which iterates nothing.
+
+    ``flow`` counts the steps whose linear flow solve missed its tolerance and
+    ``wall`` (FSI) those whose fluid-wall coupling did, each in the whole run
+    (``steps``) and in the last beat, the one Slicer shows (``shown``);
+    ``wall_mismatch_um`` is the largest RMS distance between the fluid's and
+    the wall's position of the surface they share in those steps.
+    """
+    import numpy as np
+
+    run_json = layout.flow / "run.json"
+    if not run_json.exists():
+        return None
+    run = json.loads(run_json.read_text(encoding="utf-8"))
+    with np.load(layout.flow / "steps.npz") as series:
+        times = series["times_s"]
+        missed = {"flow": ~(series["residual"] <= run["gmres_tolerance"])}
+        if "converged" in series.files:
+            missed["wall"] = ~series["converged"]
+            mismatch_m = series["coupling_residual_m"][missed["wall"]]
+    shown = np.zeros(len(times), dtype=bool)
+    shown[-round(60.0 / heart_rate_bpm / float(times[1] - times[0])):] = True
+    result: dict[str, Any] = {"steps": len(times)}
+    for name, steps in missed.items():
+        result[name] = {"steps": int(steps.sum()), "shown": int((steps & shown).sum())}
+    if "wall" in missed:
+        result["wall_mismatch_um"] = float(mismatch_m.max(initial=0.0)) * 1e6
+    return result
+
+
 def collect_result(layout: Layout, model: str) -> dict[str, Any]:
     """The listing of every output the module loads."""
     heart = json.loads(layout.heart_result.read_text(encoding="utf-8"))
@@ -691,6 +723,7 @@ def collect_result(layout: Layout, model: str) -> dict[str, Any]:
         },
         "aorta": {"labelmap": str(layout.aorta_labelmap), **aorta},
         "flow": flow,
+        "convergence": convergence(layout, float(summary["heart_rate_bpm"])),
         "summary": summary,
     }
 

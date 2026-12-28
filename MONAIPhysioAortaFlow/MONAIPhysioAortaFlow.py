@@ -50,25 +50,25 @@ WORKER = "aorta_flow_worker.py"
 HEART_WEIGHTS = "physicsnemo_mgn_duke_heart_motion"
 # Slicer's GenericAnatomyColors heart color, if the color table is unavailable.
 HEART_COLOR = (206 / 255, 110 / 255, 84 / 255)
-# The flow models (aorta_flow_worker.MODELS): label with the time of a complete
-# Apply on the sample CT (NVIDIA RTX PRO 6000 Blackwell), and whether cuDSS is
-# needed.
+# The flow models (aorta_flow_worker.MODELS): label with the time and peak GPU
+# memory of a complete Apply on the sample CT (NVIDIA RTX PRO 6000 Blackwell),
+# and whether cuDSS is needed. The heart step sets the peak of 1D and 3D.
 MODELS = (
-    ("1d", "1D rigid wall (about 9 minutes)", False),
-    ("3d", "3D rigid wall (about 10 minutes)", True),
-    ("fsi", "3D fluid-structure interaction (about 1 hour)", True),
+    ("1d", "1D rigid wall (about 10 minutes, 13 GB GPU memory)", False),
+    ("3d", "3D rigid wall (about 12 minutes, 13 GB GPU memory)", True),
+    ("fsi", "3D fluid-structure interaction (about 1 hour, 27 GB GPU memory)", True),
 )
 MODEL_TOOLTIPS = {
     "1d": "Section-averaged flow along the centerline.",
     "3d": "Navier-Stokes flow in the lumen. Needs NVIDIA cuDSS, which setup installs.",
     "fsi": (
         "Navier-Stokes flow in a lumen with an elastic wall. Needs NVIDIA cuDSS, "
-        "which setup installs, and about 60 GB of GPU memory."
+        "which setup installs."
     ),
 }
 RUNTIME_NOTE = (
-    " The time is a first Apply on the sample CT with an NVIDIA RTX PRO 6000 "
-    "GPU; other CTs and GPUs differ, and reused steps save time."
+    " Time and memory are those of a first Apply on the sample CT with an NVIDIA "
+    "RTX PRO 6000 GPU; other CTs and GPUs differ, and reused steps save time."
 )
 # The example patient of Tutorials 19-21 (aorta_flow_worker defaults).
 DEFAULT_HEART_RATE = 60.0
@@ -202,7 +202,7 @@ class MONAIPhysioAortaFlow(ScriptedLoadableModule):
             "input pressures; mesh and time-step convergence of the 3D models is "
             "not established. They are not for clinical use.\n\n"
             "Requirements: a CUDA GPU supported by the installed PyTorch with 16 GB "
-            "or more of memory (about 60 GB for the fluid-structure "
+            "or more of memory (32 GB for the fluid-structure "
             "interaction model), and about 40 GB of free system memory. 'Set up "
             "MONAI-Physio for Flow Simulation' installs MONAI-Physio, "
             "scikit-image, netgen-mesher (LGPL-2.1, bundles OpenCASCADE) and "
@@ -796,26 +796,37 @@ class MONAIPhysioAortaFlowLogic(ScriptedLoadableModuleLogic):
             yield model
 
     @staticmethod
-    def convergence_note(summary: dict[str, Any]) -> Optional[str]:
-        """A note for the user when time steps of the simulation did not
-        converge (the summary's unconverged_steps of the flow solve and
-        unconverged_coupling_steps of the FSI's fluid-wall coupling); None
-        when all converged."""
-        counts = [
-            f"{int(summary[key])} {what}"
-            for key, what in (
-                ("unconverged_steps", "flow solve"),
-                ("unconverged_coupling_steps", "fluid-wall coupling"),
+    def convergence_note(convergence: Optional[dict[str, Any]]) -> Optional[str]:
+        """What the user should know about time steps that did not converge
+        (the worker's convergence record): how many, by how much, and whether
+        any is in the heartbeat shown. None when all converged."""
+        if not convergence:
+            return None
+        parts, shown = [], 0
+        flow = convergence["flow"]
+        wall = convergence.get("wall", {"steps": 0, "shown": 0})
+        if flow["steps"]:
+            parts.append(f"the blood flow solve in {flow['steps']}")
+            shown += flow["shown"]
+        if wall["steps"]:
+            parts.append(
+                f"the coupling of blood and wall in {wall['steps']} (their positions "
+                f"differ by up to {convergence['wall_mismatch_um']:.2g} micrometers)"
             )
-            if summary.get(key)
-        ]
-        if not counts:
+            shown += wall["shown"]
+        if not parts:
             return None
         return (
-            "Some time steps of the simulation did not converge ("
-            + ", ".join(counts)
-            + "); the shown flow may be inaccurate near them. See the "
-            "'Aortic flow summary' table."
+            f"Of {convergence['steps']} time steps, "
+            + " and ".join(parts)
+            + " did not reach the solver's tolerance. "
+            + (
+                f"In the heartbeat shown: {shown}, where the flow may be less "
+                "accurate."
+                if shown else
+                "None is in the heartbeat shown; they are in the earlier "
+                "heartbeats, which let the flow settle."
+            )
         )
 
     @staticmethod
@@ -882,7 +893,7 @@ class MONAIPhysioAortaFlowLogic(ScriptedLoadableModuleLogic):
         self.contour_speeds = []
         simulated = result.get("summary", {}).get("peak_speed_m_s")
         self.simulated_peak_speed = float(simulated) if simulated is not None else None
-        note = self.convergence_note(result.get("summary", {}))
+        note = self.convergence_note(result.get("convergence"))
         if note:
             self.messages.append(note)
 
@@ -2059,13 +2070,23 @@ class MONAIPhysioAortaFlowTest(ScriptedLoadableModuleTest):
             rows = dict(logic.summary_rows(result))
             self.assertEqual(rows["outlet_flow_shares bct"], "0.2")
             self.assertEqual(rows["segmented branches"], "BCT")
-            self.assertIsNone(logic.convergence_note({"unconverged_steps": 0}))
-            self.assertIn(
-                "3 fluid-wall coupling",
-                logic.convergence_note(
-                    {"unconverged_steps": 0, "unconverged_coupling_steps": 3}
-                ),
-            )
+            converged = {"steps": 0, "shown": 0}
+            self.assertIsNone(logic.convergence_note(None))
+            self.assertIsNone(logic.convergence_note(
+                {"steps": 1200, "flow": converged, "wall": converged,
+                 "wall_mismatch_um": 0.0}
+            ))
+            record = {"steps": 1200, "flow": converged,
+                      "wall": {"steps": 2, "shown": 0}, "wall_mismatch_um": 0.0734}
+            note = logic.convergence_note(record)
+            self.assertIn("wall in 2 (their positions differ by up to 0.073", note)
+            self.assertIn("None is in the heartbeat shown", note)
+            record["wall"]["shown"] = 1
+            self.assertIn("In the heartbeat shown: 1,",
+                          logic.convergence_note(record))
+            self.assertIn("flow solve in 3 did not", logic.convergence_note(
+                {"steps": 600, "flow": {"steps": 3, "shown": 3}}
+            ))
             self.assertEqual(rows["heart stroke_volume_ml"], "31.5")
             self._check_streamlines(logic.streamlines)
             # Showing another frame traces again, from the lumen (3D) or from
