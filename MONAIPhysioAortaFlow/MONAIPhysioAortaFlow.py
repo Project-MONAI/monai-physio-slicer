@@ -12,6 +12,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Optional
 
+import ctk
 import qt
 import slicer
 from slicer.ScriptedLoadableModule import (
@@ -175,8 +176,8 @@ class MONAIPhysioAortaFlow(ScriptedLoadableModule):
             "or NV-Segment-CTMR); (4) simulates the 1D rigid-wall (Tutorial 19), 3D "
             "rigid-wall (Tutorial 20) or 3D fluid-structure interaction (Tutorial "
             "21) flow over three beats, with the outlets calibrated to the "
-            "patient's blood pressure. With 'Reuse completed steps', a step whose "
-            "inputs are unchanged is not repeated.\n\n"
+            "patient's blood pressure. With 'Reuse completed steps stored in "
+            "output folder', a step whose inputs are unchanged is not repeated.\n\n"
             "Results load as one sequence, 'Aortic flow', that plays the last "
             "simulated beat in real time: the heart surfaces at each moment of "
             "the beat, the lumen colored by speed (3D) or a tube along the "
@@ -184,12 +185,12 @@ class MONAIPhysioAortaFlow(ScriptedLoadableModule):
             "as a transform sequence ('Aorta velocity'): the distance blood "
             "moves in one frame interval. For 1D it is the section-mean velocity "
             "along the centerline, in the trunk only.\n\n"
-            "The Speed range section sets the speeds that the colors "
-            "of the streamlines (black, red, yellow, white), lumen, arrows and "
+            "In the Visualization section, Speed range sets the speeds that the "
+            "colors of the streamlines (black, red, yellow, white), lumen, arrows and "
             "contours (dark blue to dark red) span; arrows are drawn only "
             "within it, streamlines are cut to it and the contours divide it "
             "evenly. The "
-            "Streamlines, Arrows and Contours sections show or hide each view "
+            "Streamlines, Arrows and Contours panels show or hide each view "
             "of the flow and set its basic options. Instantaneous streamlines "
             "of the shown frame are traced from the seeds filling a ball "
             "around the 'Streamline seeds' point, placed just inside the "
@@ -1248,7 +1249,7 @@ class MONAIPhysioAortaFlowWidget(ScriptedLoadableModuleWidget):
         )
         form.addRow("Aorta segmenter", self.aorta_segmenter)
 
-        form = self.helper.section(self.layout, "Flow")
+        form = self.helper.section(self.layout, "Flow Simulation")
         self.model_buttons: dict[str, Any] = {}
         saved_model = self._setting("model", MODELS[0][0])
         for key, label, _ in MODELS:
@@ -1283,7 +1284,7 @@ class MONAIPhysioAortaFlowWidget(ScriptedLoadableModuleWidget):
         row.addWidget(self.output)
         row.addWidget(browse)
         form.addRow("Output folder", row)
-        self.reuse = qt.QCheckBox("Reuse completed steps")
+        self.reuse = qt.QCheckBox("Reuse completed steps stored in output folder")
         self.reuse.checked = self._setting("reuse", "true") == "true"
         self.reuse.toolTip = (
             "Skip a step (heart, inflow, aorta, flow) whose inputs and outputs are "
@@ -1292,6 +1293,11 @@ class MONAIPhysioAortaFlowWidget(ScriptedLoadableModuleWidget):
         )
         form.addRow(self.reuse)
 
+        # The display settings, each in its own panel inside this one.
+        visualization = ctk.ctkCollapsibleButton()
+        visualization.text = "Visualization"
+        self.layout.addWidget(visualization)
+        self.visualization = qt.QVBoxLayout(visualization)
         self._build_speed_controls()
         self._build_streamline_controls()
         self._build_field_controls()
@@ -1308,7 +1314,7 @@ class MONAIPhysioAortaFlowWidget(ScriptedLoadableModuleWidget):
     def _build_speed_controls(self) -> None:
         """The speed range shared by the streamlines, lumen, arrows and
         contours."""
-        form = self.helper.section(self.layout, "Speed range")
+        form = self.helper.section(self.visualization, "Speed range")
         note = qt.QLabel(
             "The colors of the lumen, arrows and contours span these "
             "speeds, from dark blue (slow) through cyan, green, yellow and "
@@ -1370,7 +1376,7 @@ class MONAIPhysioAortaFlowWidget(ScriptedLoadableModuleWidget):
     def _build_streamline_controls(self) -> None:
         """Visibility, seed ball radius, seed spacing, length and tube radius
         of the seeded streamlines."""
-        form = self.helper.section(self.layout, "Streamlines")
+        form = self.helper.section(self.visualization, "Streamlines")
         self.show_streamlines = self._check("Show streamlines", "showStreamlines", True)
         self.show_streamlines.toolTip = (
             "Show the streamlines, their seed point and ball. Hidden streamlines "
@@ -1426,7 +1432,7 @@ class MONAIPhysioAortaFlowWidget(ScriptedLoadableModuleWidget):
     def _build_field_controls(self) -> None:
         """Arrows and contours of the 'Aorta velocity' transform: the
         Transforms module's glyph and contour displays, shown together."""
-        form = self.helper.section(self.layout, "Arrows")
+        form = self.helper.section(self.visualization, "Arrows")
         self.show_arrows = self._check("Show arrows", "showArrows", True)
         self.show_arrows.toolTip = (
             "Arrows of the 'Aorta velocity' transform inside the lumen. The "
@@ -1453,7 +1459,7 @@ class MONAIPhysioAortaFlowWidget(ScriptedLoadableModuleWidget):
         self.arrow_slices.toolTip = "Also draw the arrows in the slice views."
         form.addRow(self.arrow_slices)
 
-        form = self.helper.section(self.layout, "Contours")
+        form = self.helper.section(self.visualization, "Contours")
         self.show_contours = self._check("Show contours", "showContours", False)
         self.show_contours.toolTip = (
             "Surfaces (3D views) or lines (slice views) where the blood moves at "
@@ -1834,8 +1840,8 @@ class MONAIPhysioAortaFlowWidget(ScriptedLoadableModuleWidget):
                 f"Loaded the last simulated beat as the 'Aortic flow' sequence "
                 f"({len(result['flow']['velocity'])} frames of the heart, lumen and "
                 "velocity), now playing; pause it in the Sequences toolbar. The "
-                "Speed range, Streamlines, Arrows and Contours sections show and "
-                "adjust each view of the flow; drag the 'Streamline seeds' point "
+                "panels under Visualization show and adjust each view of the "
+                "flow; drag the 'Streamline seeds' point "
                 "to trace streamlines from elsewhere."
             )
             for message in self.logic.messages:
