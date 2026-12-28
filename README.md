@@ -82,14 +82,15 @@ From Slicer's **Extensions Manager**, install **MONAIPhysio** and restart
 Slicer. To run from source instead:
 
 1. Download this repository and extract it.
-2. In Slicer, add the **`MONAIPhysioExportUSD` and `MONAIPhysioSimulation`
-   directories** to **Edit > Application Settings > Modules >
+2. In Slicer, add the **`MONAIPhysioExportUSD`, `MONAIPhysioSimulation` and
+   `MONAIPhysioAortaFlow` directories** to **Edit > Application Settings > Modules >
    Additional module paths**, then restart Slicer.
 
 Then:
 
-1. Open **Simulation > MONAI Physio USD Export** or
-   **Simulation > MONAI-Physio Simulation**.
+1. Open **Simulation > MONAI Physio USD Export**,
+   **Simulation > MONAI-Physio Simulation** or
+   **Simulation > MONAI-Physio Aortic Flow**.
 2. Pick a build in the **PyTorch** menu if needed (see Requirements) and click
    **Set up MONAI-Physio in Slicer...**, or, in the aortic flow module,
    **Set up MONAI-Physio for Flow Simulation**, which also installs the flow
@@ -398,8 +399,8 @@ process, writing into a subfolder of the output folder named after the CT:
    that run already performs the `total` task) or NV-Segment-CTMR, the
    segmenter of Tutorials 19-21. A branch that is not found has no outlet; the
    log warns.
-4. **Flow**: the model chosen under **Flow**, with the tutorials' settings
-   (three beats; time step 5 ms for 3D and 2.5 ms for FSI; 2 mm elements; FSI
+4. **Flow**: the model chosen under **Flow Simulation**, with the tutorials'
+   settings (three beats; time step 5 ms for 3D and 2.5 ms for FSI; 2 mm elements; FSI
    spacing 1.25 mm; frames every 0.03 s):
    - **1D rigid wall** (Tutorial 19): section-averaged flow along the
      centerline.
@@ -418,8 +419,8 @@ process, writing into a subfolder of the output folder named after the CT:
    `aorta_flow.usd` (which `monai-physio-view` shows), `summary.json`, the time
    series (`steps.npz`) and the plots.
 
-With **Reuse completed steps** (on by default) a step is skipped when its
-inputs (the CT's SHA-256, its settings, the MONAI-Physio version) are those
+With **Reuse completed steps stored in output folder** (on by default) a step
+is skipped when its inputs (the CT's SHA-256, its settings, the MONAI-Physio version) are those
 recorded in `steps.json` and its outputs exist, unless a step it reads reran.
 Changing only the flow model or the pressures therefore reruns only the flow.
 
@@ -450,11 +451,12 @@ Each frame holds:
   section-mean velocity along the centerline, in the trunk only. It has two
   displays, both limited to the lumen: arrows (**Aorta velocity arrows**,
   shown) and contours (**Aorta velocity contours**, hidden).
-  - The module's **Speed range** section sets one minimum and maximum speed
+  - The settings below are panels in the module's **Visualization** section.
+    **Speed range** sets one minimum and maximum speed
     (m/s), by default 0.05 and 1.0 (about a healthy aorta's peak systolic
     speed), in steps of 0.01 m/s. **Use peak** sets the maximum to the
     fastest speed in any frame of the loaded results, rounded up to 0.01 m/s;
-    the section also shows the simulation's own peak in the same frames from
+    the panel also shows the simulation's own peak in the same frames from
     its summary, which can be higher because it counts every node of the
     simulation's quadratic elements while the shown lumen, streamlines and
     arrows use only their corner nodes (sample CT: 0.70 m/s shown, 0.77 m/s
@@ -479,18 +481,18 @@ Each frame holds:
     vessel's outline (its surface is the wall, where blood is still). The minimum is at least 0.01 m/s: still grid points
     outside the lumen would otherwise draw as lines. The 1D centerline keeps
     its own range of the signed section-mean velocity.
-  - The **Arrows** section shows or hides the arrows and sets their spacing,
+  - The **Arrows** panel shows or hides the arrows and sets their spacing,
     length scale (percent of the distance moved in one frame interval) and
     diameter (default 1.5 mm; thicker arrows reach through the wall and hide
     the contours). The Transforms module edits the same arrows and has their
     other options.
-  - The **Contours** section shows or hides surfaces (3D views) where blood
+  - The **Contours** panel shows or hides surfaces (3D views) where blood
     moves at a number of speeds (default 3, at most 10) that divide the speed
     range evenly, and sets their resolution and opacity; the speeds outlined
-    are listed at the bottom of the section (by default 0.29, 0.53 and 0.76
+    are listed at the bottom of the panel (by default 0.29, 0.53 and 0.76
     m/s). A speed well below the peak gives a surface just inside the wall that
     hides the faster core.
-  - Each section can also draw its display in the slice views. The slice
+  - The **Arrows** and **Contours** panels can also draw their display in the slice views. The slice
     views are centered on the aortic root and the labels drawn as outlines.
     Axial slices cut the flow across, so its in-plane arrows are short
     there; the sagittal and coronal slices show it lengthwise.
@@ -503,8 +505,8 @@ Each frame holds:
   lumen mesh's (3D and FSI) or the section-mean field's (1D). Drag the point in
   the 3D or slice views to move the ball (it cannot be deleted or added to);
   the ball shows as a translucent sphere, and as a circle in the slice views,
-  and the lines follow it and the shown frame. The module's **Streamlines**
-  section shows or hides them (hidden lines are not traced) and sets the
+  and the lines follow it and the shown frame. The **Streamlines**
+  panel shows or hides them (hidden lines are not traced) and sets the
   ball's radius (0 seeds one line at the point), the seed spacing (default
   3 mm: about 80 lines in the sample CT's 7.4 mm ball, retraced at about 11
   frames per second during playback; 1.5 mm gives about 480 lines and about 4
