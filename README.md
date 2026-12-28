@@ -609,5 +609,5 @@ suggests, because it lives in the Project-MONAI GitHub organization among many
 other repositories: every MONAI-Physio repository there starts with
 `monai-physio` so related repositories are found together.
 
-Report problems through this repository's
-[Issues](https://github.com/Project-MONAI/monai-physio-slicer/issues) page.
+Report problems on the MONAI-Physio
+[Issues](https://github.com/Project-MONAI/monai-physio/issues/views/MDQ6VmlldzQ2MDQ2) page.
