@@ -518,6 +518,43 @@ def arch_labelmap():
 
 
 @unittest.skipUnless(HAS_AORTA and HAS_CUDA, "needs the aorta extra and a CUDA GPU")
+class ConvergenceTests(unittest.TestCase):
+    """The record of time steps that did not converge."""
+
+    def record(self, series: dict, run: "dict | None") -> "dict | None":
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as folder:
+            layout = worker.Layout(Path(folder), "Chest", "fsi")
+            layout.flow.mkdir()
+            np.savez(layout.flow / "steps.npz", **series)
+            if run is not None:
+                (layout.flow / "run.json").write_text(json.dumps(run))
+            return worker.convergence(layout, 60.0)
+
+    def test_counts_steps_in_the_run_and_in_the_beat_shown(self) -> None:
+        import numpy as np
+
+        times = 0.1 * np.arange(1, 31)  # three beats of ten steps
+        residual = np.full(30, 1e-6)
+        residual[[5, 19]] = 1e-3  # the last before the shown beat
+        converged = np.ones(30, dtype=bool)
+        converged[[3, 20, 29]] = False  # the shown beat's first and last
+        mismatch = np.full(30, 9e-6)  # of converged steps: not reported
+        mismatch[[3, 20, 29]] = 1e-8, 7e-8, 2e-8
+        run = {"gmres_tolerance": 1e-5}
+        rigid = {"times_s": times, "residual": residual}
+        self.assertEqual(
+            self.record(rigid, run), {"steps": 30, "flow": {"steps": 2, "shown": 0}}
+        )
+        record = self.record(
+            {**rigid, "converged": converged, "coupling_residual_m": mismatch}, run
+        )
+        self.assertEqual(record["wall"], {"steps": 3, "shown": 2})
+        self.assertAlmostEqual(record["wall_mismatch_um"], 0.07)
+        self.assertIsNone(self.record({"times_s": times}, None))
+
+
 class FlowStepTests(unittest.TestCase):
     """The 1D flow step for real, on a synthetic arch: MONAI-Physio's own
     geometry, flow and file writers, then the Slicer views."""
@@ -542,6 +579,7 @@ class FlowStepTests(unittest.TestCase):
             worker.run_flow(args, layout)
         frames = json.loads(layout.views_json.read_text())
         summary = json.loads((layout.flow / "summary.json").read_text())
+        self.assertIsNone(worker.convergence(layout, 60.0))
         self.assertEqual(len(frames["centerline"]), 33)
         self.assertAlmostEqual(
             frames["inflow_start_s"],
