@@ -74,8 +74,20 @@ class RuntimeTests(unittest.TestCase):
 
         with patch.object(runtime.importlib.metadata, "version", side_effect=version):
             self.assertEqual(runtime.bundled_constraints(), [
-                f"numpy=={np.__version__}", f"vtk=={vtk.vtkVersion.GetVTKVersion()}"
+                f"numpy=={np.__version__}",
+                f"vtk=={vtk.vtkVersion.GetVTKVersion()}",
+                "torch<2.16",
             ])
+            versions["torch"] = "2.14.1+cu132"
+            self.assertIn("torch==2.14.1+cu132", runtime.bundled_constraints())
+            versions["torch"] = "2.16.0+cu132"
+            with self.assertRaisesRegex(RuntimeError, "below 2.16"):
+                runtime.bundled_constraints()
+
+    def test_offered_torch_builds_are_below_the_limit(self) -> None:
+        limit = tuple(map(int, runtime.TORCH_LIMIT.split(".")))
+        for build in runtime.TORCH_BUILDS:
+            self.assertLess(tuple(map(int, build.split("."))), limit)
 
     def test_missing_distribution_metadata_blocks_setup(self) -> None:
         with patch.object(

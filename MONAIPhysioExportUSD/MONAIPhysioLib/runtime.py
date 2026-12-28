@@ -15,6 +15,11 @@ from typing import Any, Callable, Optional
 MONAI_PHYSIO_VERSION = "2026.12.0"
 REQUIREMENT = f"monai-physio=={MONAI_PHYSIO_VERSION}"
 
+# First PyTorch that MONAI-Physio cannot use: 2.16 removed torch.jit.script,
+# which torch-geometric (2.8.1 and older) calls on import. MONAI-Physio's
+# releases after 2026.12.0 declare this limit themselves.
+TORCH_LIMIT = "2.16"
+
 # PyTorch builds published on download.pytorch.org for CPython 3.12 (Windows
 # and Linux): version -> (matching torchvision, computation backends). CUDA
 # 12.8+ builds are needed for RTX 50 / Blackwell GPUs; cu128 stops at 2.11.
@@ -240,7 +245,11 @@ def bundled_constraints() -> list[str]:
     These constraints protect versions already supplied by the application,
     rather than imposing an extension-specific VTK/NumPy version. pip cannot
     safely resolve VTK if the bundled build has no distribution metadata.
+    PyTorch is kept at the installed version, or below TORCH_LIMIT when pip
+    is to choose one; an installed PyTorch at or above the limit is refused.
     """
+    from packaging.version import Version
+
     if sys.version_info < (3, 11):
         raise RuntimeError(
             "MONAI-Physio requires Python 3.11 or newer. This Slicer uses "
@@ -261,7 +270,15 @@ def bundled_constraints() -> list[str]:
                     "Automatic dependency installation cannot protect it. "
                     "This Slicer build is not supported."
                 ) from None
+            if name == "torch":
+                constraints.append(f"torch<{TORCH_LIMIT}")
             continue
+        if name == "torch" and Version(version) >= Version(TORCH_LIMIT):
+            raise RuntimeError(
+                f"PyTorch {version} is installed; MONAI-Physio needs a version "
+                f"below {TORCH_LIMIT}. Pick a build in the PyTorch menu and run "
+                "'Set up MONAI-Physio in Slicer...' again."
+            )
         loaded_version = {
             "numpy": np.__version__,
             "vtk": vtk.vtkVersion.GetVTKVersion(),
