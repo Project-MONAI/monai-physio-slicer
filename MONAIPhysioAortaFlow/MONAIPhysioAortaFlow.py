@@ -1182,7 +1182,7 @@ class MONAIPhysioAortaFlowWidget(ScriptedLoadableModuleWidget):
         row.addWidget(download)
         form.addRow("Chest CT", row)
 
-        form = self.helper.section(self.layout, "Heart")
+        form = self.helper.section(self.layout, "Heart Segmentation")
         self.heart_segmenter = self._combo(
             HEART_SEGMENTERS, self._setting("heartSegmenter", DEFAULT_HEART_SEGMENTER)
         )
@@ -1220,6 +1220,8 @@ class MONAIPhysioAortaFlowWidget(ScriptedLoadableModuleWidget):
         )
         self.simpleware_label = qt.QLabel("Simpleware executable")
         form.addRow(self.simpleware_label, self.simpleware_exe)
+
+        form = self.helper.section(self.layout, "Heart Motion Simulation")
         self.frames = qt.QSpinBox()
         self.frames.setRange(2, MAX_FRAMES)
         self.frames.value = int(self._setting("frames", str(DEFAULT_FRAMES)))
@@ -1235,7 +1237,7 @@ class MONAIPhysioAortaFlowWidget(ScriptedLoadableModuleWidget):
         )
         form.addRow("Heart rate (beats per minute)", self.heart_rate)
 
-        form = self.helper.section(self.layout, "Aorta")
+        form = self.helper.section(self.layout, "Aorta Segmentation")
         self.aorta_segmenter = self._combo(
             AORTA_SEGMENTERS, self._setting("aortaSegmenter", DEFAULT_AORTA_SEGMENTER)
         )
@@ -1249,7 +1251,7 @@ class MONAIPhysioAortaFlowWidget(ScriptedLoadableModuleWidget):
         )
         form.addRow("Aorta segmenter", self.aorta_segmenter)
 
-        form = self.helper.section(self.layout, "Flow Simulation")
+        form = self.helper.section(self.layout, "Aorta Flow Simulation")
         self.model_buttons: dict[str, Any] = {}
         saved_model = self._setting("model", MODELS[0][0])
         for key, label, _ in MODELS:
