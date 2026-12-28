@@ -1149,6 +1149,7 @@ class MONAIPhysioAortaFlowWidget(ScriptedLoadableModuleWidget):
         self.created: list[Any] = []
         self.work: Optional[tempfile.TemporaryDirectory[str]] = None
         self.output_dir: Optional[Path] = None
+        self.usd: Optional[Path] = None  # The flow of the last run.
         self.heart_color = HEART_COLOR
         self.inlet: Optional[dict[str, Any]] = None
         self.helper.flow_setup = True
@@ -1286,6 +1287,7 @@ class MONAIPhysioAortaFlowWidget(ScriptedLoadableModuleWidget):
         row.addWidget(self.output)
         row.addWidget(browse)
         form.addRow("Output folder", row)
+        self.helper.build_viewer_row(form, lambda: self.usd)
         self.reuse = qt.QCheckBox("Reuse completed steps stored in output folder")
         self.reuse.checked = self._setting("reuse", "true") == "true"
         self.reuse.toolTip = (
@@ -1834,6 +1836,7 @@ class MONAIPhysioAortaFlowWidget(ScriptedLoadableModuleWidget):
                 result, self.heart_color, play=True,
                 image_directions=self._image_directions(),
             )
+            self.usd = Path(result["usd"])
             self.inlet = result["flow"].get("inlet")
             self._update_display_controls()
             # The colors span these results' speeds.

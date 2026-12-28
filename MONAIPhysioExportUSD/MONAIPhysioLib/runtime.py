@@ -4,10 +4,11 @@
 from __future__ import annotations
 
 import importlib.metadata
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import IO, Any, Callable, Optional
 
 
 # Each extension release is tied to the one MONAI-Physio release it was
@@ -427,6 +428,84 @@ def flow_requirements(torch_build: Optional[str]) -> list[str]:
         *extra_requirements("monai-physio", FLOW_EXTRAS),
         f"nvidia-cudss-cu{cuda_major(torch_build)}",
     ]
+
+
+# MONAI-Physio's extra with the USD viewer's packages (Newton, pyglet and
+# imgui-bundle) for its OpenGL renderer.
+VIEW_EXTRAS = ("view",)
+
+
+def missing_view_requirements() -> list[str]:
+    """Requirements of the USD viewer that the installed packages do not meet."""
+    from packaging.requirements import Requirement
+
+    missing = []
+    for text in extra_requirements("monai-physio", VIEW_EXTRAS):
+        requirement = Requirement(text)
+        try:
+            version = importlib.metadata.version(requirement.name)
+        except importlib.metadata.PackageNotFoundError:
+            missing.append(text)
+            continue
+        if not requirement.specifier.contains(version, prereleases=True):
+            missing.append(text)
+    return missing
+
+
+def ensure_view_dependencies(log: Callable[[str], Any] = print) -> bool:
+    """Install the USD viewer's packages into Slicer's Python, on user action.
+
+    Asks first, and keeps PyTorch, NumPy and VTK as MONAI-Physio's setup does.
+    Returns whether the viewer can start: False when the user declined.
+    """
+    import slicer
+
+    problem = monai_physio_problem()
+    if problem:
+        raise RuntimeError(problem)
+    packages = missing_view_requirements()
+    if not packages:
+        return True
+    if slicer.app.testingEnabled():
+        return False
+    constraints = bundled_constraints()
+    with tempfile.TemporaryDirectory(prefix="slicer-physio-view-setup-") as work:
+        path = Path(work) / "constraints.txt"
+        path.write_text("\n".join(constraints) + "\n", encoding="utf-8")
+        if not slicer.util.confirmYesNoDisplay(
+            "The MONAI-Physio viewer needs more packages in Slicer's Python: "
+            + ", ".join(packages)
+            + ". Install them now? Existing numerical package versions will be "
+            "constrained.",
+            windowTitle="MONAI-Physio viewer setup",
+        ):
+            return False
+        log(f"Installing {', '.join(packages)}...")
+        slicer.util.pip_install(["-c", str(path), *packages])
+    return True
+
+
+def start_viewer(usd: Path, output: IO[bytes]) -> subprocess.Popen[bytes]:
+    """Open a USD file in MONAI-Physio's viewer, a process of its own.
+
+    The viewer is not tied to Slicer: it stays open when Slicer closes. Its
+    messages go to output, a file rather than a pipe for that reason.
+    """
+    import slicer
+
+    return subprocess.Popen(
+        [str(python_slicer()), "-u", "-m", "monai_physio.cli.view",
+         str(usd.resolve()),
+         "--play"],
+        stdin=subprocess.DEVNULL,
+        stdout=output,
+        stderr=subprocess.STDOUT,
+        env=slicer.util.startupEnvironment(),
+        # The viewer saves its window layout (imgui.ini) in its folder.
+        cwd=slicer.app.temporaryPath,
+        # Slicer has no console, so Windows would open one for the viewer.
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
 
 
 def ensure_native_dependencies(

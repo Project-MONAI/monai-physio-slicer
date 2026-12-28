@@ -422,6 +422,7 @@ class MONAIPhysioSimulationWidget(ScriptedLoadableModuleWidget):
         self.created: list[Any] = []
         self.work: Optional[tempfile.TemporaryDirectory[str]] = None
         self.vtp_dir: Optional[Path] = None
+        self.usd: Optional[Path] = None  # The animated USD of the last run.
         self.color = LUNG_COLOR
         self.heart_color = HEART_COLOR
         self.run_simulation = "cardiac"
@@ -631,6 +632,7 @@ class MONAIPhysioSimulationWidget(ScriptedLoadableModuleWidget):
             0, self.usd_colors.findData(self._setting("usdColors", "slicer"))
         )
         self._sub_row(form, "USD colors and materials", self.usd_colors, self.usd_enabled)
+        self.helper.build_viewer_row(form, lambda: self.usd)
         self.ct_enabled = qt.QCheckBox("Write the 4D-CT (the CT warped to each stage)")
         self.ct_enabled.checked = self._setting("ctEnabled", "true") == "true"
         form.addRow(self.ct_enabled)
@@ -1005,6 +1007,7 @@ class MONAIPhysioSimulationWidget(ScriptedLoadableModuleWidget):
             self.created = self.logic.load_results(
                 result, self.color, self.run_simulation, self.heart_color
             )
+            self.usd = Path(result["usd"]) if result.get("usd") else None
             surfaces = len(result["surfaces"]) + len(result.get("heart_surfaces") or [])
             self.helper.log.appendPlainText(
                 f"Loaded {surfaces} surfaces"

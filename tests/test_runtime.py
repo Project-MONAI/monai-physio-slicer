@@ -2,6 +2,7 @@
 """Test interpreter selection and package protection without changing Python."""
 
 import importlib.util
+import os
 import sys
 import tempfile
 import types
@@ -223,6 +224,90 @@ class RuntimeTests(unittest.TestCase):
             with self.subTest(torch=torch):
                 with self.assertRaisesRegex(RuntimeError, "not a CUDA 12 or 13"):
                     self.run_setup(torch, flow=True)
+
+
+class ViewerTests(unittest.TestCase):
+    """The USD viewer's packages and its process, with a stand-in for Slicer."""
+
+    REQUIRES = [
+        "usd-core>=26.11",
+        "newton<1.10,>=1.9.0; extra == 'view'",
+        "imgui-bundle>=1.93.0; extra == 'view'",
+        "monai-physio[view]; extra == 'view-rtx'",
+        "newton[rtx]<1.10,>=1.9.0; extra == 'view-rtx'",
+    ]
+
+    def setUp(self) -> None:
+        self.versions = {
+            "monai-physio": runtime.MONAI_PHYSIO_VERSION, "usd-core": "26.11", "imgui-bundle": "1.92.0",
+            "numpy": np.__version__, "vtk": vtk.vtkVersion.GetVTKVersion(),
+        }
+
+        def version(name: str) -> str:
+            if name in self.versions:
+                return self.versions[name]
+            raise runtime.importlib.metadata.PackageNotFoundError(name)
+
+        self.installed: list = []
+        self.answers: list = []
+        util = types.SimpleNamespace(
+            pip_install=self.installed.append,
+            confirmYesNoDisplay=lambda text, **kwargs: self.answers.pop(),
+            startupEnvironment=lambda: dict(os.environ, FROM_SLICER="yes"),
+        )
+        app = types.SimpleNamespace(
+            testingEnabled=lambda: False, temporaryPath=tempfile.gettempdir()
+        )
+        slicer = types.SimpleNamespace(app=app, util=util)
+        for patcher in (
+            patch.dict(sys.modules, {"slicer": slicer}),
+            patch.object(runtime.importlib.metadata, "version", version),
+            patch.object(
+                runtime.importlib.metadata, "requires", lambda name: self.REQUIRES
+            ),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_missing_packages_are_installed_only_when_confirmed(self) -> None:
+        needed = ["newton<1.10,>=1.9.0", "imgui-bundle>=1.93.0"]
+        self.assertEqual(runtime.missing_view_requirements(), needed)
+        self.answers = [False]
+        self.assertFalse(runtime.ensure_view_dependencies(lambda m: None))
+        self.assertEqual(self.installed, [])
+        self.answers = [True]
+        self.assertTrue(runtime.ensure_view_dependencies(lambda m: None))
+        (arguments,) = self.installed
+        self.assertEqual((arguments[0], arguments[2:]), ("-c", needed))
+
+    def test_nothing_is_asked_when_the_packages_are_there(self) -> None:
+        self.versions.update({"newton": "1.9.0", "imgui-bundle": "1.93.101"})
+        self.assertTrue(runtime.ensure_view_dependencies(lambda m: None))
+        self.assertEqual(self.installed, [])
+
+    def test_another_monai_physio_is_refused(self) -> None:
+        self.versions["monai-physio"] = "2026.12.0"
+        with self.assertRaisesRegex(RuntimeError, "2026.12.0 is installed"):
+            runtime.ensure_view_dependencies(lambda m: None)
+
+    def test_the_viewer_is_a_process_that_writes_to_a_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            runtime, "python_slicer", lambda: Path(sys.executable)
+        ), patch.object(
+            runtime.subprocess, "Popen", wraps=runtime.subprocess.Popen
+        ) as popen:
+            log = Path(directory) / "view.log"
+            # Whether or not monai-physio is installed, a missing file fails.
+            with open(log, "wb") as output:
+                process = runtime.start_viewer(Path(directory) / "none.usd", output)
+            self.assertNotEqual(process.wait(timeout=120), 0)
+            self.assertTrue(log.read_text(encoding="utf-8").strip())
+        (command,), options = popen.call_args
+        self.assertEqual(
+            command[1:4], ["-u", "-m", "monai_physio.cli.view"]
+        )
+        self.assertEqual(options["env"]["FROM_SLICER"], "yes")
+        self.assertEqual(options["cwd"], tempfile.gettempdir())
 
 
 class TorchChoiceTests(unittest.TestCase):
