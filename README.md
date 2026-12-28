@@ -50,10 +50,11 @@ torch-geometric and Warp); setup also installs torch-scatter, which the
 simulations' motion networks need but MONAI-Physio does not install. Slicer
 does not ship PyTorch. If a PyTorch is already installed in Slicer, for example
 by the PyTorch extension, setup keeps it when a prebuilt torch-scatter wheel
-exists for that build; otherwise choose a build from the **PyTorch** menu. The
-GPU must be supported
-by the PyTorch build: Blackwell / RTX 50 GPUs need CUDA 12.8 or newer. If you
-only export surfaces, choose a CPU build: it is a much smaller download.
+exists for that build; otherwise choose a build from the **PyTorch** menu.
+PyTorch 2.16 and newer are refused, because torch-geometric does not support
+them yet. The GPU must be supported by the PyTorch build: Blackwell / RTX 50
+GPUs need CUDA 12.8 or newer. If you only export surfaces, choose a CPU build:
+it is a much smaller download.
 
 ## Downloads and first run
 
