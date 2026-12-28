@@ -7,6 +7,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from typing import Optional
 from unittest.mock import patch
 
 import numpy as np
@@ -32,13 +33,14 @@ class RuntimeTests(unittest.TestCase):
                 return version
             return patch.object(runtime.importlib.metadata, "version", lookup)
 
-        self.assertEqual(runtime.REQUIREMENT, "monai-physio==2026.12.0")
+        self.assertEqual(runtime.REQUIREMENT, "monai-physio==2026.12.1")
         for version, problem in (
             (None, "not installed"),
             ("2026.9.1", "2026.9.1 is installed"),
             ("2026.11.3", "2026.11.3 is installed"),
-            ("2026.12.0", None),
-            ("2026.12.1", "2026.12.1 is installed"),
+            ("2026.12.0", "2026.12.0 is installed"),
+            ("2026.12.1", None),
+            ("2026.12.2", "2026.12.2 is installed"),
             ("2027.1.0", "2027.1.0 is installed"),
         ):
             with self.subTest(version=version), installed(version):
@@ -142,6 +144,85 @@ class RuntimeTests(unittest.TestCase):
             with patch.object(runtime, "bundled_constraints") as constraints:
                 self.assertFalse(runtime.ensure_native_dependencies())
                 constraints.assert_not_called()
+
+    def run_setup(self, torch: Optional[str], flow: bool, answer: bool = True):
+        """Run setup with a fake Slicer; return pip's calls and the questions."""
+        calls: list = []
+        questions: list = []
+
+        def confirm(text: str, windowTitle: str) -> bool:
+            questions.append(text)
+            return answer
+
+        util = types.SimpleNamespace(
+            pip_install=lambda args: calls.append(args[2:]),
+            confirmYesNoDisplay=confirm,
+        )
+        slicer = types.SimpleNamespace(
+            app=types.SimpleNamespace(testingEnabled=lambda: False), util=util
+        )
+        requires = {
+            "monai-physio": [
+                "scipy", "scikit-image>=0.26.0; extra == 'aorta'",
+                "monai-physio[netgen]; extra == 'aorta'",
+                "netgen-mesher; extra == 'netgen'", "pytest; extra == 'dev'",
+            ],
+            "antspyx": [],
+        }
+        with patch.dict(sys.modules, {"slicer": slicer}), patch.object(
+            runtime, "installed_torch", return_value=torch
+        ), patch.object(runtime, "install_torch_scatter"), patch.object(
+            runtime, "bundled_constraints", return_value=["numpy==2"]
+        ), patch.object(
+            runtime.importlib.metadata, "requires", side_effect=requires.get
+        ):
+            done = runtime.ensure_native_dependencies(
+                None, log=lambda m: None, flow=flow
+            )
+        self.assertEqual(done, answer)
+        return calls, questions
+
+    def test_flow_setup_asks_once_and_adds_the_flow_packages(self) -> None:
+        plain, _ = self.run_setup("2.14.1+cu132", flow=False)
+        for torch, cudss in (
+            ("2.14.1+cu132", "nvidia-cudss-cu13"), ("2.12.1+cu126", "nvidia-cudss-cu12"),
+        ):
+            with self.subTest(torch=torch):
+                calls, questions = self.run_setup(torch, flow=True)
+                self.assertEqual(calls[:-1], plain)
+                self.assertEqual(
+                    calls[-1], ["scikit-image>=0.26.0", "netgen-mesher", cudss]
+                )
+                self.assertEqual(len(questions), 1)
+                self.assertIn("LGPL-2.1", questions[0])
+        calls, _ = self.run_setup("2.14.1+cu132", flow=True, answer=False)
+        self.assertEqual(calls, [])
+
+    def test_setup_updates_another_monai_physio(self) -> None:
+        def installed(version: Optional[str]):
+            def lookup(name: str) -> str:
+                if name != "monai-physio":
+                    return "1.0"
+                if version is None:
+                    raise runtime.importlib.metadata.PackageNotFoundError(name)
+                return version
+            return patch.object(runtime.importlib.metadata, "version", lookup)
+
+        for flow in (False, True):
+            with self.subTest(flow=flow), installed("2026.12.0"):
+                calls, (question,) = self.run_setup("2.14.1+cu132", flow=flow)
+                self.assertEqual(calls[0], ["monai-physio==2026.12.1", "--no-deps"])
+                self.assertIn("2026.12.0 is updated to 2026.12.1", question)
+        for version in (None, "2026.12.1"):
+            with self.subTest(version=version), installed(version):
+                _, (question,) = self.run_setup("2.14.1+cu132", flow=False)
+                self.assertNotIn("is updated to", question)
+
+    def test_flow_setup_needs_a_cuda_build_before_installing(self) -> None:
+        for torch in (None, "2.14.1+cpu", "2.14.1"):
+            with self.subTest(torch=torch):
+                with self.assertRaisesRegex(RuntimeError, "not a CUDA 12 or 13"):
+                    self.run_setup(torch, flow=True)
 
 
 class TorchChoiceTests(unittest.TestCase):

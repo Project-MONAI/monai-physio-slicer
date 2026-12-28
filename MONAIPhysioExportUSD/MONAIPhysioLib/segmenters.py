@@ -41,8 +41,8 @@ DEFAULT_HEART_SEGMENTER = HEART_SEGMENTERS[0][0]
 # Segmenters of the aorta and its arch branches for the aortic flow; the first
 # is the default (aorta_flow_worker.AORTA_SEGMENTERS holds the same keys).
 AORTA_SEGMENTERS = (
-    ("totalsegmentator", "TotalSegmentator total (open)"),
-    ("nvsegment", "NV-Segment-CTMR (Tutorials 19-21)"),
+    ("totalsegmentator", "TotalSegmentator"),
+    ("nvsegment", "NV-Segment-CTMR"),
 )
 DEFAULT_AORTA_SEGMENTER = AORTA_SEGMENTERS[0][0]
 

@@ -23,8 +23,8 @@ Phases:
     cpu    Start Slicer with CUDA_VISIBLE_DEVICES=-1: surface and hexahedra
            export must succeed and tetrahedra export must fail with a
            reported error.
-    aorta  "Set up aortic flow..." (installs into Slicer's Python), then the
-           aortic flow of the sample CT with the default segmenters and the
+    aorta  "Set up MONAI-Physio for Flow Simulation" with the installed
+           PyTorch (installs into Slicer's Python), then the aortic flow of the sample CT with the default segmenters and the
            model in MONAI_PHYSIO_VALIDATION_FLOW_MODEL (default 1d). Needs a
            CUDA GPU and a TotalSegmentator academic license already set
            (configuration or MONAI_PHYSIO_TOTALSEGMENTATOR_LICENSE).
@@ -519,9 +519,11 @@ def phase_aorta(validation: Validation) -> None:
         from MONAIPhysioLib.runtime import flow_dependency_problem
 
         widget = module_widget("MONAIPhysioAortaFlow")
-        widget._setup_flow()
+        widget.helper._setup_dependencies()
         log = widget.helper.log.toPlainText()
         (validation.output / "flow-setup-log.txt").write_text(log, encoding="utf-8")
+        if "Dependency setup completed" not in log:
+            raise RuntimeError("setup did not report completion; see flow-setup-log.txt")
         problem = flow_dependency_problem()
         if problem:
             raise RuntimeError(problem)
@@ -594,8 +596,11 @@ def aortic_flow(validation: Validation) -> dict[str, Any]:
 
 
 def seeded_streamlines(widget: Any) -> dict[str, Any]:
-    """Trace the seeded streamlines of every flow frame: each frame must give
-    lines that leave the seed ball downstream (along the root inlet's flow)."""
+    """Trace the seeded streamlines of every flow frame: each frame in which
+    blood leaves the seed ball downstream (along the root inlet's flow) faster
+    than the shown minimum speed must give lines that follow it. A rigid 1D
+    aorta has no flow at all while the inflow is zero, so other frames may give
+    none."""
     import numpy as np
     from vtk.util import numpy_support
 
@@ -612,9 +617,17 @@ def seeded_streamlines(widget: Any) -> dict[str, Any]:
     axis = np.array([1.0, 1.0, -1.0]) * np.asarray(widget.inlet["normal"], dtype=float)
     axis /= np.linalg.norm(axis)
     center = streamlines.center_point()
-    lines, reach, seconds = [], [], []
+    lines, reach, seconds, moving = [], [], [], []
+    interval_s = json.loads(
+        (widget.output_dir / "result.json").read_text(encoding="utf-8")
+    )["flow"]["frame_interval_s"]
+    # Clear of the minimum, at which the lines are cut.
+    threshold = 1.2 * widget.speed_min.value
     for item in range(sequence.GetNumberOfDataNodes()):
         browser.SetSelectedItemNumber(item)
+        transform = sequence.GetNthDataNode(item).GetTransformToParent()
+        moved_mm = np.array(transform.TransformPoint(*center)) - center
+        moving.append(float(moved_mm @ axis) * 1e-3 / interval_s > threshold)
         start = time.perf_counter()
         streamlines.update()
         seconds.append(time.perf_counter() - start)
@@ -626,12 +639,19 @@ def seeded_streamlines(widget: Any) -> dict[str, Any]:
         )
         reach.append(float(((points - center) @ axis).max()) - streamlines.radius_mm)
     streamlines.configure(tube_radius_mm=widget.tube_radius.value)
-    if min(lines) == 0 or min(reach) <= 0.0:
-        raise RuntimeError(f"a frame gave no downstream streamlines: {lines}, {reach}")
+    if not any(moving):
+        raise RuntimeError("no frame has flow at the seeds")
+    if any(m and (n == 0 or r <= 0.0) for m, n, r in zip(moving, lines, reach)):
+        raise RuntimeError(
+            f"a frame with flow gave no downstream streamlines: {moving}, {lines}, {reach}"
+        )
     return {
         "seeds": streamlines.seed_count,
+        "frames_with_flow_at_seeds": sum(moving),
         "streamlines_per_frame": [min(lines), max(lines)],
-        "streamline_reach_mm": [round(min(reach), 1), round(max(reach), 1)],
+        "streamline_reach_mm": [
+            round(f(r for m, r in zip(moving, reach) if m), 1) for f in (min, max)
+        ],
         "trace_seconds": [round(min(seconds), 3), round(max(seconds), 3)],
     }
 

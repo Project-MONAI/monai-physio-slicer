@@ -255,6 +255,10 @@ class Layout:
     def views_json(self) -> Path:
         return self.flow / "views.json"
 
+    @property
+    def flow_usd(self) -> Path:
+        return self.flow / "aorta_flow.usd"
+
     def outputs(self, step: str) -> list[Path]:
         return {
             "heart": [self.heart_result, self.heart_labelmap, self.heart_mask,
@@ -507,7 +511,7 @@ def flow_workflow(model: str, flow_parameters: Any, branches: list[str]) -> Any:
 
 
 def run_flow(args: argparse.Namespace, layout: Layout) -> None:
-    """Simulate the flow and write the tutorials' files and Slicer's views."""
+    """Simulate the flow and write its USD file, series and Slicer's views."""
     import aorta_flow_views as views
     import itk
     import numpy as np
@@ -539,10 +543,13 @@ def run_flow(args: argparse.Namespace, layout: Layout) -> None:
 
     progress(86, "Writing the results")
     visualize = AortaVisualizeFlowNS(log_level=logging.INFO)
+    saved = visualize.save_series(result, str(layout.flow))
     if args.model == "1d":
-        saved = visualize.save_results_1d(result, str(layout.flow))
+        saved["usd"] = visualize.save_flow_usd_1d(
+            result, str(layout.flow_usd), frame_interval_s=FRAME_INTERVAL_S
+        )
     else:
-        saved = visualize.save_results_3d(result, str(layout.flow))
+        saved["usd"] = visualize.save_flow_usd(result, str(layout.flow_usd))
     saved["plot"] = visualize.save_plots(result, str(layout.flow))
     summary = result["summary"]
     print(
@@ -560,7 +567,9 @@ def run_flow(args: argparse.Namespace, layout: Layout) -> None:
             result["geometry"], result["series"], beat_s, layout.slicer,
             FRAME_INTERVAL_S,
         )
-        frames["lumen_surface"] = saved["surface"]
+        surface = layout.slicer / "lumen_surface.vtp"
+        result["geometry"]["surface"].save(str(surface))
+        frames["lumen_surface"] = str(surface)
     else:
         frames = views.write_views_3d(
             result["mesh"], result["frames"], result["geometry"]["ports"],
@@ -667,9 +676,6 @@ def collect_result(layout: Layout, model: str) -> dict[str, Any]:
     aorta = json.loads(layout.aorta_json.read_text(encoding="utf-8"))
     flow = json.loads(layout.views_json.read_text(encoding="utf-8"))
     summary = json.loads((layout.flow / "summary.json").read_text(encoding="utf-8"))
-    if "inflow_start_s" not in flow:
-        # Views of a reused flow step written before it was recorded.
-        flow["inflow_start_s"] = inflow_start_s(inflow)
     return {
         "model": model,
         "heart": {

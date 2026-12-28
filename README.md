@@ -40,7 +40,7 @@ TotalSegmentator academic license (see below).
 | --- | --- | --- | --- | --- |
 | Slicer | 5.10 or newer (Python 3.12) | same | same | same |
 | PyTorch | installed by setup (CPU build is enough) | CUDA build | CUDA build | CUDA 12 or 13 build (NVIDIA publishes cuDSS only for those) |
-| Other packages | | | | scikit-image, netgen-mesher and NVIDIA cuDSS, installed by **Set up aortic flow...** |
+| Other packages | | | | scikit-image, netgen-mesher and NVIDIA cuDSS, installed by **Set up MONAI-Physio for Flow Simulation** |
 | GPU | not needed | CUDA GPU | CUDA GPU with 16 GB or more (about 15 GB used when tested) | as the cardiac simulation for 1D and 3D rigid wall (peaks of 23 and 17 GB when tested); the FSI model peaked at 59 GB |
 | System memory | | | about 40 GB free, RAM plus page file, for a 512x512 chest CT (respiratory peak 37 GB, cardiac 24 GB; the combined simulation runs the two fits one after the other) | as the cardiac simulation |
 | Disk | several GB for the Python packages | same | plus about 1.4 GB of network weights, and, for a 4D-CT, disk space for every frame (tutorial 13 measured about 0.4 GB each for its chest CT) | plus netgen-mesher and cuDSS (several hundred MB) |
@@ -69,7 +69,7 @@ Downloads happen only on these actions:
 | First cardiac **Apply** (asks first) | Pretrained Duke heart-motion network and heart shape model into `~/.monai_physio/network_weights` | MONAI-Physio's GitHub release |
 | First **Apply** with the TotalSegmentator heart segmenter (asks first) | TotalSegmentator's models (`total`, `lung_vessels`, `body`, `heartchambers_highres` and `tissue_4_types`), about 2 GB, into `~/.totalsegmentator` | TotalSegmentator's download locations |
 | First combined **Apply** (asks first) | Both pretrained networks above | as above |
-| **Set up aortic flow...** (asks first) | MONAI-Physio's `aorta` extra (scikit-image, netgen-mesher: LGPL-2.1, bundles OpenCASCADE) and `nvidia-cudss-cu12` or `-cu13` | PyPI |
+| **Set up MONAI-Physio for Flow Simulation**, in the aortic flow module (asks first) | Everything **Set up MONAI-Physio in Slicer...** installs, plus MONAI-Physio's `aorta` extra (scikit-image, netgen-mesher: LGPL-2.1, bundles OpenCASCADE) and `nvidia-cudss-cu12` or `-cu13` | as above |
 | First aortic flow **Apply** (asks first) | The Duke heart-motion network, as the cardiac simulation; TotalSegmentator's models or NV-Segment-CTMR's weights, for the chosen segmenters | as above |
 | **Download sample models** / **Download sample** | Sample model scene (80 MB) / chest CT (89 MB), cached | this repository's `Data` release |
 
@@ -91,11 +91,13 @@ Then:
 1. Open **Simulation > MONAI Physio USD Export** or
    **Simulation > MONAI-Physio Simulation**.
 2. Pick a build in the **PyTorch** menu if needed (see Requirements) and click
-   **Set up MONAI-Physio in Slicer...**. Setup uses Slicer's Python package
+   **Set up MONAI-Physio in Slicer...**, or, in the aortic flow module,
+   **Set up MONAI-Physio for Flow Simulation**, which also installs the flow
+   packages and needs a CUDA 12 or 13 build. Setup uses Slicer's Python package
    manager and asks for confirmation before installing. Restart Slicer if
    packages were installed or changed. The modules need exactly MONAI-Physio
-   **2026.12.0**; with another version installed, Apply asks you to run
-   setup, which installs 2026.12.0.
+   **2026.12.1**; with another version installed, such as 2026.12.0, Apply
+   asks you to run setup, which updates it to 2026.12.1.
 3. Work runs in Slicer's bundled `PythonSlicer`, using the same installed
    Python packages as Slicer while keeping the UI responsive.
 
@@ -400,17 +402,20 @@ process, writing into a subfolder of the output folder named after the CT:
    (three beats; time step 5 ms for 3D and 2.5 ms for FSI; 2 mm elements; FSI
    spacing 1.25 mm; frames every 0.03 s):
    - **1D rigid wall** (Tutorial 19): section-averaged flow along the
-     centerline; minutes.
+     centerline.
    - **3D rigid wall** (Tutorial 20): Navier-Stokes in the lumen; needs cuDSS.
    - **3D fluid-structure interaction** (Tutorial 21): an elastic wall; needs
-     cuDSS. About an hour, and a GPU with about 60 GB of memory, in
-     validation.
+     cuDSS and a GPU with about 60 GB of memory.
+
+   A first **Apply** on the sample CT took 9, 10 and 59 minutes on an NVIDIA
+   RTX PRO 6000 Blackwell Max-Q, 8.5 of them for the first three steps.
 
    **Systolic** and **Diastolic pressure** (default 112/78 mmHg, the
    tutorials' example patient) are the patient's cuff pressures, inputs: the
    outlets are calibrated so the simulated root pressure matches them. They
-   are not results. The tutorials' files (`fields.npz`, `summary.json`, the
-   plots and meshes) are written to `flow_<model>/`.
+   are not results. `flow_<model>/` holds the result as one OpenUSD file,
+   `aorta_flow.usd` (which `monai-physio-view` shows), `summary.json`, the time
+   series (`steps.npz`) and the plots.
 
 With **Reuse completed steps** (on by default) a step is skipped when its
 inputs (the CT's SHA-256, its settings, the MONAI-Physio version) are those
@@ -429,12 +434,8 @@ Each frame holds:
   the heart's filling, not at heart stage 0, so the worker records that
   start on the heartbeat's time axis (`inflow_start_s` in `views.json`,
   -0.29 s for the sample CT) and the module adds it to each frame's simulated
-  time: the aorta's peak flow then plays while the ventricle empties. For
-  reused results written before it was recorded, the worker computes it from
-  the inflow. Results written before the worker recorded the shown beat's
-  start time (`start_s`) use the first time saved in the flow folder's
-  `time.npz` (3D and FSI); without it the heart starts at its first stage
-  and the log says so. The heart is colored by how far its surface has
+  time: the aorta's peak flow then plays while the ventricle empties. The
+  heart is colored by how far its surface has
   moved from the reference heart (`DeformationMagnitude`, mm), white for still
   to magenta for the largest motion of all the shown stages (Slicer's
   CoolTint3 table), a hue the flow's colors do not use.
@@ -598,9 +599,9 @@ cmake --build build --target package
 ## Versions and releases
 
 Releases use MONAI-Physio's calendar versions, and each is tied to one
-MONAI-Physio release: release `2026.12.0` requires exactly MONAI-Physio
-2026.12.0, because MONAI-Physio's API can change between releases. Each
-release is tagged with its bare version (`2026.12.0`). The Slicer catalog builds `main` for Slicer Preview, and the
+MONAI-Physio release: release `2026.12.1` requires exactly MONAI-Physio
+2026.12.1, because MONAI-Physio's API can change between releases. Each
+release is tagged with its bare version (`2026.12.1`). The Slicer catalog builds `main` for Slicer Preview, and the
 `5.12` and `5.10` branches for those Slicer Stable releases. See
 [Publish and submit to Slicer's Extensions Catalog](docs/SLICER_SUBMISSION.md)
 for the fork-and-pull-request flow, the release steps and the catalog entries.

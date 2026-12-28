@@ -551,6 +551,12 @@ class FlowStepTests(unittest.TestCase):
         self.assertLess(frames["inlet"]["normal"][2], -0.9)
         self.assertGreater(frames["inlet"]["radius_mm"], 3.0)
         self.assertTrue(Path(frames["lumen_surface"]).exists())
+        self.assertEqual(frames["files"]["usd"], str(layout.flow_usd))
+        from pxr import Usd
+
+        stage = Usd.Stage.Open(str(layout.flow_usd))
+        self.assertTrue(stage.GetPrimAtPath("/World/aorta_flow/Centerline"))
+        self.assertEqual(stage.GetEndTimeCode() - stage.GetStartTimeCode(), 33)
         self.assertIn("bct", summary["outlet_flow_shares"])
         # The root pressure is calibrated to the input within a few mmHg.
         self.assertLess(abs(summary["root_systolic_mmhg"] - 112.0), 5.0)
