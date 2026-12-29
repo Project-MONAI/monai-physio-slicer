@@ -21,9 +21,9 @@ from slicer.ScriptedLoadableModule import (
     ScriptedLoadableModuleTest,
 )
 
-# The shared MONAIPhysioLib ships with MONAIPhysioExportUSD. Installed modules
+# The shared MONAIPhysioLib ships with MONAIPhysioUSDViewer. Installed modules
 # share one directory; from a source checkout add the sibling module directory.
-_SIBLING = Path(__file__).resolve().parent.parent / "MONAIPhysioExportUSD"
+_SIBLING = Path(__file__).resolve().parent.parent / "MONAIPhysioUSDViewer"
 if _SIBLING.is_dir() and str(_SIBLING) not in sys.path:
     sys.path.append(str(_SIBLING))
 
@@ -250,7 +250,7 @@ class MONAIPhysioSimulationLogic(ScriptedLoadableModuleLogic):
         slicer_color is then the lung color and heart_color the heart's."""
         worker_name = SIMULATIONS[simulation]["worker"]
         worker = (
-            Path(__file__).resolve().parent.parent / "MONAIPhysioExportUSD"
+            Path(__file__).resolve().parent.parent / "MONAIPhysioUSDViewer"
             / "MONAIPhysioLib" / worker_name
         )
         if not worker.is_file():
@@ -427,7 +427,7 @@ class MONAIPhysioSimulationWidget(ScriptedLoadableModuleWidget):
         self.heart_color = HEART_COLOR
         self.run_simulation = "cardiac"
         self.own_cardiac_frames: Optional[int] = None
-        self.helper.build_header(self.layout, with_models=False)
+        self.helper.build_header(self.layout)
 
         form = self.helper.section(self.layout, "Input")
         self.volume = slicer.qMRMLNodeComboBox()
@@ -632,7 +632,7 @@ class MONAIPhysioSimulationWidget(ScriptedLoadableModuleWidget):
             0, self.usd_colors.findData(self._setting("usdColors", "slicer"))
         )
         self._sub_row(form, "USD colors and materials", self.usd_colors, self.usd_enabled)
-        self.helper.build_viewer_row(form, lambda: self.usd)
+        self.helper.build_view_button(form, lambda: self.usd)
         self.ct_enabled = qt.QCheckBox("Write the 4D-CT (the CT warped to each stage)")
         self.ct_enabled.checked = self._setting("ctEnabled", "true") == "true"
         form.addRow(self.ct_enabled)

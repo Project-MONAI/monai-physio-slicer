@@ -1,7 +1,7 @@
 # Publish and submit to Slicer's Extensions Catalog
 
 The **MONAIPhysio** extension holds three Python scripted modules in Slicer's
-**Simulation** category: USD Export, Simulation and Aortic Flow. The
+**Simulation** category: USD Viewer, Simulation and Aortic Flow. The
 [README](../README.md) describes them, their requirements and their downloads.
 
 ## Repositories
@@ -56,7 +56,7 @@ MONAI-Physio, so it does not run the workflows. There is no other CI.
 
 Each release requires exactly the MONAI-Physio release of the same version
 (`MONAI_PHYSIO_VERSION` in
-[runtime.py](../MONAIPhysioExportUSD/MONAIPhysioLib/runtime.py) and
+[runtime.py](../MONAIPhysioUSDViewer/MONAIPhysioLib/runtime.py) and
 `Resources/requirements.txt`).
 
 1. In the fork, commit the changes on a branch `release_<version>`.
@@ -119,7 +119,7 @@ asks:
 
 If the repository is renamed or moved, update the README links, the homepage,
 icon and screenshot URLs in [CMakeLists.txt](../CMakeLists.txt), `RELEASE_URL`
-in [runtime.py](../MONAIPhysioExportUSD/MONAIPhysioLib/runtime.py), and
+in [runtime.py](../MONAIPhysioUSDViewer/MONAIPhysioLib/runtime.py), and
 `scm_url` in every catalog entry.
 
 ## References

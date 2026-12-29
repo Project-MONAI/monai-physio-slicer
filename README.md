@@ -5,10 +5,12 @@ and connecting Slicer to NVIDIA Omniverse, built on
 [MONAI-Physio](https://github.com/Project-MONAI/monai-physio). It holds three
 modules, all in Slicer's **Simulation** category:
 
-- **MONAI Physio USD Export** writes Slicer surface models, or tetrahedral or
-  hexahedral volume meshes made from them, to an OpenUSD file, keeping
-  geometry, placement and appearance, and can rewrite it as the scene changes.
-  Its **View USD** button opens the file in MONAI-Physio's own viewer.
+- **MONAI-Physio USD Viewer** shows 3D and 4D data in MONAI-Physio's own
+  viewer: it opens an OpenUSD file, or converts the scene (models, segments,
+  volumes and sequences of them) to one, keeping geometry, placement and
+  appearance. It can also write tetrahedral or hexahedral volume meshes, and
+  rewrite the file as the scene changes. The **View USD** buttons of the other
+  two modules switch to it.
 - **MONAI-Physio Simulation** predicts one breathing cycle of lung motion, one
   heartbeat of heart motion, or both together (the heart beating while the
   lungs breathe) from one chest CT, and loads the moving surfaces and the
@@ -19,15 +21,16 @@ modules, all in Slicer's **Simulation** category:
   centerline colored by velocity, streamlines, and the velocity field as a
   transform the Transforms module can show.
 
-![USD export of the sample models](docs/images/export-usd.png)
+![USD viewer module with the sample models](docs/images/usd-viewer.png)
 
 ![Respiratory simulation of the sample chest CT (release 2026.11.1 module panel)](docs/images/simulation.png)
 
 **Status:** experimental. Tested on Windows 11 with an NVIDIA GPU: USD export
 and respiratory simulation in Slicer 5.10, 5.12 and 5.13 Preview; cardiac and
 combined simulation and aortic flow in Slicer 5.13 Preview only, checked by
-eye. The viewer button was tried in Slicer 5.13 Preview only, with the packages
-in a separate folder. macOS and Linux are untested beyond the modules'
+eye. The USD viewer, and the conversion of segments, volumes and sequences, were
+tried in Slicer 5.13 Preview only, with the viewer's packages in a separate
+folder. macOS and Linux are untested beyond the modules'
 self-tests.
 **License:** Apache License 2.0; see [LICENSE.txt](LICENSE.txt) and
 [NOTICE.txt](NOTICE.txt) for retained Slicer-template attribution.
@@ -39,11 +42,11 @@ TotalSegmentator academic license (see below).
 
 ## Requirements
 
-| | USD Export: surface, hexahedra | USD Export: tetrahedra | Simulation (respiratory, cardiac, combined) | Aortic flow |
+| | USD Viewer: write scene, hexahedra | USD Viewer: viewer window, tetrahedra | Simulation (respiratory, cardiac, combined) | Aortic flow |
 | --- | --- | --- | --- | --- |
 | Slicer | 5.10 or newer (Python 3.12) | same | same | same |
 | PyTorch | installed by setup (CPU build is enough) | CUDA build | CUDA build | CUDA 12 or 13 build (NVIDIA publishes cuDSS only for those) |
-| Other packages | | | | scikit-image, netgen-mesher and NVIDIA cuDSS, installed by **Set up MONAI-Physio for Flow Simulation** |
+| Other packages | | Newton, pyglet and imgui-bundle for the viewer window, installed by **Set up MONAI-Physio USD Viewer** | | scikit-image, netgen-mesher and NVIDIA cuDSS, installed by **Set up MONAI-Physio for Flow Simulation** |
 | GPU | not needed | CUDA GPU | CUDA GPU with 16 GB or more (about 15 GB used when tested) | CUDA GPU with 16 GB or more for 1D and 3D rigid wall (13 GB used when tested), 32 GB for FSI (27 GB used) |
 | System memory | | | about 40 GB free, RAM plus page file, for a 512x512 chest CT (respiratory peak 37 GB, cardiac 24 GB; the combined simulation runs the two fits one after the other) | as the cardiac simulation |
 | Disk | several GB for the Python packages | same | plus about 1.4 GB of network weights, and, for a 4D-CT, disk space for every frame (tutorial 13 measured about 0.4 GB each for its chest CT) | plus netgen-mesher and cuDSS (several hundred MB) |
@@ -56,7 +59,7 @@ by the PyTorch extension, setup keeps it when a prebuilt torch-scatter wheel
 exists for that build; otherwise choose a build from the **PyTorch** menu.
 PyTorch 2.16 and newer are refused, because torch-geometric does not support
 them yet. The GPU must be supported by the PyTorch build: Blackwell / RTX 50
-GPUs need CUDA 12.8 or newer. If you only export surfaces, choose a CPU build:
+GPUs need CUDA 12.8 or newer. If you only write surfaces to USD, choose a CPU build:
 it is a much smaller download.
 
 ## Downloads and first run
@@ -74,7 +77,7 @@ Downloads happen only on these actions:
 | First combined **Apply** (asks first) | Both pretrained networks above | as above |
 | **Set up MONAI-Physio for Flow Simulation**, in the aortic flow module (asks first) | Everything **Set up MONAI-Physio in Slicer...** installs, plus MONAI-Physio's `aorta` extra (scikit-image, netgen-mesher: LGPL-2.1, bundles OpenCASCADE) and `nvidia-cudss-cu12` or `-cu13` | as above |
 | First aortic flow **Apply** (asks first) | The Duke heart-motion network, as the cardiac simulation; TotalSegmentator's models or NV-Segment-CTMR's weights, for the chosen segmenters | as above |
-| First **View USD** or **View another file...** (asks first) | The viewer's packages: Newton, pyglet and imgui-bundle | PyPI |
+| **Set up MONAI-Physio USD Viewer**, in the USD viewer module (asks first) | Everything **Set up MONAI-Physio in Slicer...** installs, plus MONAI-Physio's `view` extra (Newton, pyglet and imgui-bundle) | as above |
 | **Download sample models** / **Download sample** | Sample model scene (80 MB) / chest CT (89 MB), cached | this repository's `Data` release |
 
 The first setup and the first run of each simulation are therefore much slower
@@ -86,17 +89,19 @@ From Slicer's **Extensions Manager**, install **MONAIPhysio** and restart
 Slicer. To run from source instead:
 
 1. Download this repository and extract it.
-2. In Slicer, add the **`MONAIPhysioExportUSD`, `MONAIPhysioSimulation` and
+2. In Slicer, add the **`MONAIPhysioUSDViewer`, `MONAIPhysioSimulation` and
    `MONAIPhysioAortaFlow` directories** to **Edit > Application Settings > Modules >
    Additional module paths**, then restart Slicer.
 
 Then:
 
-1. Open **Simulation > MONAI Physio USD Export**,
+1. Open **Simulation > MONAI-Physio USD Viewer**,
    **Simulation > MONAI-Physio Simulation** or
    **Simulation > MONAI-Physio Aortic Flow**.
 2. Pick a build in the **PyTorch** menu if needed (see Requirements) and click
-   **Set up MONAI-Physio in Slicer...**, or, in the aortic flow module,
+   **Set up MONAI-Physio in Slicer...**. In the USD viewer module the button is
+   **Set up MONAI-Physio USD Viewer**, which also installs the viewer's
+   packages; in the aortic flow module it is
    **Set up MONAI-Physio for Flow Simulation**, which also installs the flow
    packages and needs a CUDA 12 or 13 build. Setup uses Slicer's Python package
    manager and asks for confirmation before installing. Restart Slicer if
@@ -120,48 +125,82 @@ from this extension's
 (PyTorch 2.12 with CUDA 13.0/13.2, and 2.13 and 2.14 with CPU, CUDA 13.0 and
 13.2). The **PyTorch** menu marks builds that have no prebuilt torch-scatter.
 
-## Export to USD
+## Viewing USD files and the scene
 
-1. Load polygonal models in Slicer, or export a segmentation to models using
-   Slicer's Segmentations module.
-2. In **MONAI Physio USD Export**, the **Models** section exports every visible
-   surface model by default. Uncheck **Export all visible surface models** to
-   pick one model. Models that cannot be exported (lines, textures, ...) are
-   skipped with a log message when exporting all. **Download sample models**
-   adds a scene of 88 segmented chest and abdomen models (80 MB,
-   checksum-verified and cached; also in the **Sample Data** module under
-   **Simulation**) to the current scene.
-3. In **USD output**, choose the colors and the mesh type (below) and the
-   **Output USD file**
-   (`...` opens a save dialog at the last saved file). Click **Apply** to write
-   it; with no file set, Apply asks for one first.
-4. Click **View USD** to see the result in MONAI-Physio's viewer (below), open
-   it in an Omniverse application, or add it as a USD reference.
+**MONAI-Physio USD Viewer** opens MONAI-Physio's viewer in a window of its own.
+The viewer plays moving surfaces, colors them by displacement, speed, strain or
+the values in the file, shows slices of 3D and 4D images, shows flow as
+particles, streamlines or arrows, and cuts everything with a plane; see its
+[documentation](https://project-monai.github.io/monai-physio/viewing_usd.html).
+
+To view a USD file, choose it in **USD file** and click **View USD file**. The
+**View USD** button of the other two modules switches here and opens the file of
+their last run.
+
+To view the scene:
+
+1. In **Scene**, leave **Convert everything visible** checked, or uncheck it to
+   pick a **Single model**. Everything visible is:
+   - the visible surface models;
+   - the visible segments of segmentations, as closed surfaces;
+   - with **Include the volumes shown in the slice views**, those volumes, and
+     volumes shown by volume rendering. All voxels are written, and the viewer
+     shows slices of them, starting with the coronal slice of the first volume.
+
+   With **Include all frames of sequences**, whatever a sequence browser changes,
+   or moves with a transform, is written for every item, at the browser's
+   playback rate; otherwise the shown item is. Several browsers all start at
+   time 0. A long 4D volume makes a large file.
+
+   What cannot be converted (lines, textures, color volumes, a nonlinear
+   transform on a volume, ...) is skipped with a log message.
+   **Download sample models** adds a scene of 88 segmented chest and abdomen
+   models (80 MB, checksum-verified and cached; also in the **Sample Data**
+   module under **Simulation**) to the current scene.
+2. In **USD output**, choose the colors and the mesh type (below). The scene is
+   written to a temporary file unless you choose an **Output USD file**
+   (`...` opens a save dialog).
+3. Click **Convert and view**. Uncheck **Open in the viewer when converted** to
+   only write the file, for example to open it in an Omniverse application or to
+   add it as a USD reference; this does not need the viewer's packages.
    Exported stages use meters and Y-up. When referencing into a stage with other
    units or axes, apply the corresponding scale/orientation at the reference.
 
-The stage holds every model as a sibling mesh under one level, with one camera
-and one light, and materials shared under `/World/Looks`:
+- The viewer needs a CUDA GPU. It runs as its own process, with OpenGL
+  rendering, and stays open when Slicer closes. Its window can take about half a
+  minute to appear.
+- When the file is written again, by **Convert and view** or **AutoRun**, the
+  open viewer shows the new content and keeps its time and camera.
+- If the viewer cannot start, a dialog says so and the module's log shows its
+  messages.
+
+The stage holds every surface as a sibling mesh under one level, with one camera
+and one light, and materials shared under `/World/Looks`. Sequences become time
+samples:
 
 ```
 /World
-  /SlicerModel/<model name>   one Mesh (or TetMesh) per model
+  /SlicerModel/<name>         one Mesh (or TetMesh) per model or segment
+  /Images/<volume name>       one image per volume, with MONAI-Physio's schema
   /Looks/<material>           SlicerMaterial, or one OmniSurface_<anatomy>
   /Camera, /DistantLight
 ```
 
 **AutoRun** works like Slicer's CLI modules (e.g. Model Maker): while the
 AutoRun button is down, the file is re-written after a short pause. Its menu
-selects the triggers: **AutoRun on changed parameter** (models choice, colors,
-mesh type, resolution, output file), **AutoRun on modified input** (a model, its display settings, its
-transform, or the set of models changes), and **AutoRun cancels running
+selects the triggers: **AutoRun on changed parameter** (scene choice, colors,
+mesh type, resolution, output file), **AutoRun on modified input** (a model,
+segmentation or volume, its display settings, its transform, or the set of them
+changes), and **AutoRun cancels running
 process** (otherwise a change during an export queues one more run). This
 writes a file; it is not Live Sync into a running Omniverse app.
 
 **Colors and materials** chooses how exported objects look:
 
 - **Slicer display colors** (default) keeps each model's current Slicer color,
-  scalar coloring, opacity and specularity, using USD Preview Surface. Models
+  scalar coloring, opacity and specularity, using USD Preview Surface.
+  MONAI-Physio's viewer shows scalar coloring by the same values and range, but
+  with its own colormap. Models
   created from segmentations already carry Slicer's
   [GenericAnatomyColors](https://www.slicer.org/wiki/Slicer3:2010_GenericAnatomyColors)
   terminology colors.
@@ -181,7 +220,7 @@ writes a file; it is not Live Sync into a running Omniverse app.
 **Mesh** chooses the geometry written for each model:
 
 - **Surface** (default) writes the model's own polygons.
-- **Tetrahedra** fills each model with voxel elements of the **Sampling
+- **Tetrahedra** (of the shown frame only) fills each model with voxel elements of the **Sampling
   resolution** (mm) and writes a `UsdGeom.TetMesh`, with its surface faces, for
   simulation (e.g. deformable bodies). Each voxel inside the model becomes six
   tetrahedra that share faces with their neighbors' (a conforming mesh). The
@@ -191,7 +230,7 @@ writes a file; it is not Live Sync into a running Omniverse app.
   0.75 mm to 0.07 mm off the surface on average. Cells lying entirely on a flat
   face that matches the voxel grid exactly (e.g. an axis-aligned box) are
   dropped by that step.
-- **Hexahedra** writes the same voxels as hexahedra. USD has no hexahedral
+- **Hexahedra** (of the shown frame only) writes the same voxels as hexahedra. USD has no hexahedral
   prim, so each model is a `UsdGeom.Mesh` of its boundary quads that holds every
   point, with the cells in the custom `int[]` attribute
   `physio:hexVertexIndices` (8 point indices per cell, in VTK_HEXAHEDRON order).
@@ -206,24 +245,6 @@ only if no model can be meshed. Volume meshes take one color per model (Slicer's
 coloring is not carried over), and store the element size as
 `monai_physio:element_size_mm` custom data. The voxel grid of one model is
 limited to 30 million voxels.
-
-## Viewing USD files
-
-**View USD**, in each of the three modules, opens the USD file that the module
-wrote in MONAI-Physio's viewer; **View another file...** opens any other USD
-file. The viewer plays moving surfaces, colors them by displacement, speed,
-strain or the values in the file, shows flow as particles, streamlines or
-arrows, and cuts everything with a plane; see its
-[documentation](https://project-monai.github.io/monai-physio/viewing_usd.html).
-
-- The first use asks to install the viewer's packages into Slicer's Python.
-  They need the MONAI-Physio setup above, and a CUDA GPU at run time.
-- The viewer runs as its own process, with OpenGL rendering, and stays open
-  when Slicer closes. Its window can take about half a minute to appear.
-- When the file is written again, for example by **AutoRun**, the open viewer
-  shows the new content and keeps its time and camera.
-- If the viewer cannot start, a dialog says so and the module's log shows its
-  messages.
 
 ## Choosing the motion
 
@@ -566,12 +587,17 @@ clinical use.
 | Linear/nonlinear parent transforms | Baked into a copy; original model unchanged |
 | Solid RGB and opacity | Display primvars and bound USD Preview Surface |
 | Point/cell scalar colors | Baked lookup-table colors and alpha |
+| Segment surface, color and 3D opacity | As a model's |
+| Scalar volume and label map | MONAI-Physio image: all voxels, grid, linear transform and window/level |
+| Sequence items | Time samples at the browser's playback rate |
 | Visibility and backface culling | USD visibility and double-sided attributes |
 | Flat/smooth shading | Explicit point normals |
 | Numeric point/cell arrays | MONAI-Physio's standard primvars |
 | Name, MRML attributes and display settings | Display name and JSON custom metadata |
 | Phong specularity | Approximate Preview Surface specular/roughness mapping |
 
+Types of voxel that ITK's Python cannot read are stored as 16-bit whole numbers
+if they fit, else as 32-bit floating point.
 Textures, clipping, lines/points, wireframe display, frontface culling, multiple
 display nodes and view-restricted display nodes are rejected with an explanation.
 Transform hierarchies and field-data arrays are not reconstructed as USD objects.
@@ -594,8 +620,8 @@ and skips when they are unavailable.
 Each module has a Slicer self-test. In Slicer's Python console:
 
 ```python
-from MONAIPhysioExportUSD import MONAIPhysioExportUSDTest
-MONAIPhysioExportUSDTest().runTest()
+from MONAIPhysioUSDViewer import MONAIPhysioUSDViewerTest
+MONAIPhysioUSDViewerTest().runTest()
 from MONAIPhysioSimulation import MONAIPhysioSimulationTest
 MONAIPhysioSimulationTest().runTest()
 from MONAIPhysioAortaFlow import MONAIPhysioAortaFlowTest
@@ -607,8 +633,8 @@ your scene. Slicer's extension factory runs them, with Slicer's generic module
 tests, on Windows, macOS and Linux every night.
 
 [`tools/slicer_validation.py`](tools/slicer_validation.py) runs the modules
-end to end in an installed Slicer: setup, self-tests, export of the sample
-models, a respiratory simulation of the sample CT and, in its `aorta` phase,
+end to end in an installed Slicer: setup, self-tests, conversion of the sample
+models to USD (without opening the viewer), a respiratory simulation of the sample CT and, in its `aorta` phase,
 the aortic flow setup and an aortic flow of the sample CT. The cardiac and
 combined simulations are not covered by it. It installs packages and
 downloads data, so use a Slicer you can restore. Its docstring gives the

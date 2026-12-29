@@ -17,7 +17,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import vtk
 
@@ -36,10 +36,10 @@ def load_file(name: str, path: Path) -> Any:
 
 snapshot_module = load_file(
     "ModelSnapshot",
-    ROOT / "MONAIPhysioExportUSD/MONAIPhysioLib/snapshot.py",
+    ROOT / "MONAIPhysioUSDViewer/MONAIPhysioLib/snapshot.py",
 )
 worker = load_file(
-    "slicer_export_worker", ROOT / "MONAIPhysioExportUSD/MONAIPhysioLib/export_worker.py"
+    "slicer_export_worker", ROOT / "MONAIPhysioUSDViewer/MONAIPhysioLib/export_worker.py"
 )
 
 
@@ -99,9 +99,10 @@ class CaptureTests(unittest.TestCase):
             )
         )
         self.fake_slicer = types.SimpleNamespace(vtkMRMLTransformNode=api)
-        self.patch = patch.dict(sys.modules, {"slicer": self.fake_slicer})
-        self.patch.start()
-        self.addCleanup(self.patch.stop)
+        # Not patch.dict: it would also forget the VTK modules that are first
+        # imported during a test, and loading those twice crashes PyVista.
+        sys.modules["slicer"] = self.fake_slicer
+        self.addCleanup(sys.modules.pop, "slicer")
         self.model, self.display, self.poly = model_fixture()
 
     def capture(self) -> tuple[dict[str, Any], Any]:
@@ -237,8 +238,7 @@ class UsdRoundTripTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        # setUp patches sys.modules, which would discard (and half-reload) the
-        # heavy imports made inside a test; import them once, unpatched.
+        # Import the heavy dependencies once, before setUp adds a fake slicer.
         import monai_physio.convert_vtk_to_usd  # noqa: F401
 
     def test_usd_round_trip(self) -> None:
@@ -302,6 +302,124 @@ class UsdRoundTripTests(unittest.TestCase):
         self.assertEqual(len({str(m.GetPath()) for m in meshes}), 2)
         for mesh in meshes:
             self.assertTrue(UsdShade.MaterialBindingAPI(mesh).ComputeBoundMaterial()[0])
+
+    def moving(self, grow: bool) -> Path:
+        """Three frames, 0.5 s apart, that rise by 10 mm; the last may have
+        more points."""
+        paths = []
+        for frame in range(3):
+            source = vtk.vtkPlaneSource()
+            source.SetOrigin(0, 0, 10 * frame)
+            source.SetPoint1(10, 0, 10 * frame)
+            source.SetPoint2(0, 10, 10 * frame)
+            source.SetXResolution(2 if grow and frame == 2 else 1)
+            source.Update()
+            values = vtk.vtkFloatArray()
+            values.SetName("Speed (m/s)")
+            for point in range(source.GetOutput().GetNumberOfPoints()):
+                values.InsertNextValue(point + frame)
+            source.GetOutput().GetPointData().AddArray(values)
+            self.model.GetPolyData.return_value = source.GetOutput()
+            self.display.GetScalarVisibility.return_value = 1
+            self.display.GetActiveScalarName.return_value = "Speed (m/s)"
+            self.display.GetColorNode.return_value = types.SimpleNamespace(
+                GetScalarsToColors=vtk.vtkLookupTable
+            )
+            self.display.GetScalarRange.return_value = (0.0, 8.0)
+            self.display.GetScalarRangeFlag.return_value = 0
+            paths.append(
+                snapshot_module.capture_model(self.model, self.path / f"f{frame}")
+            )
+        return snapshot_module.join_frames(paths, [0.0, 0.5, 1.0])
+
+    def test_sequence_becomes_time_samples(self) -> None:
+        from pxr import Usd, UsdGeom
+
+        for grow in (False, True):
+            with self.subTest(grow=grow), redirect_stdout(io.StringIO()):
+                snapshot = self.moving(grow)
+                output = worker.export_snapshots(
+                    [snapshot], self.path / f"moving{grow}.usdc"
+                )
+                stage = Usd.Stage.Open(str(output))
+                (prim,) = stage.GetPrimAtPath("/World/SlicerModel").GetChildren()
+                mesh = UsdGeom.Mesh(prim)
+                points = mesh.GetPointsAttr()
+                self.assertEqual(points.GetTimeSamples(), [0.0, 12.0, 24.0])
+                self.assertEqual(
+                    (stage.GetStartTimeCode(), stage.GetEndTimeCode()), (0.0, 24.0)
+                )
+                # Superior is the stage's Y axis, in meters; the model is moved up 300 mm.
+                for code, height in ((0.0, 0.3), (12.0, 0.31), (24.0, 0.32)):
+                    self.assertAlmostEqual(points.Get(code)[0][1], height, places=6)
+                    self.assertEqual(
+                        len(mesh.GetDisplayColorPrimvar().Get(code)),
+                        len(points.Get(code)),
+                    )
+                self.assertEqual(
+                    len(mesh.GetFaceVertexCountsAttr().GetTimeSamples()),
+                    3 if grow else 0,
+                )
+                self.assertEqual(
+                    prim.GetAttribute("physio:surface_display:color_by").Get(),
+                    "Speed_m_s",
+                )
+                field = UsdGeom.PrimvarsAPI(prim).GetPrimvar("physio:Speed_m_s")
+                self.assertEqual(field.Get(12.0)[0], 1.0)
+                self.assertNotIn(
+                    "frames",
+                    json.loads(prim.GetCustomDataByKey("slicer:metadata")),
+                )
+
+    def volume(self, name: str, value: int, folder: str) -> Path:
+        """A snapshot of a 2 x 3 x 4 volume, as capture_volume() writes it."""
+        import itk
+        import numpy as np
+
+        directory = self.path / folder
+        directory.mkdir()
+        image = itk.image_from_array(np.full((4, 3, 2), value, dtype=np.int16))
+        image.SetOrigin((-10.0, -20.0, 30.0))
+        itk.imwrite(image, str(directory / "volume.mha"))
+        path = directory / "snapshot.json"
+        path.write_text(json.dumps({
+            "version": 1, "volume": "volume.mha", "name": name,
+            "labelmap": False, "window": [40.0, 400.0],
+        }))
+        return path
+
+    def test_volumes_with_and_without_models(self) -> None:
+        import numpy as np
+        from pxr import Usd, UsdGeom
+
+        still = self.volume("Chest CT", 5, "still")
+        moving = snapshot_module.join_frames(
+            [self.volume("Chest CT", 7 + i, f"v{i}") for i in range(2)], [0.0, 0.5]
+        )
+        model = snapshot_module.capture_model(self.model, self.path / "model")
+        for name, snapshots in (
+            ("volumes", [still, moving]), ("all", [model, still, moving])
+        ):
+            with self.subTest(name=name), redirect_stdout(io.StringIO()):
+                output = worker.export_snapshots(snapshots, self.path / f"{name}.usdc")
+                stage = Usd.Stage.Open(str(output))
+                images = stage.GetPrimAtPath("/World/Images").GetChildren()
+                self.assertEqual(
+                    [p.GetName() for p in images], ["Chest_CT", "Chest_CT_2"]
+                )
+                voxels = images[0].GetAttribute("physio:image:voxels")
+                self.assertEqual(set(np.asarray(voxels.Get())), {5})
+                corner = UsdGeom.XformCache().GetLocalToWorldTransform(images[0])
+                np.testing.assert_allclose(
+                    corner.ExtractTranslation(), (-0.01, 0.03, 0.02)
+                )
+                phases = images[1].GetAttribute("physio:image:voxels")
+                rate = stage.GetTimeCodesPerSecond()
+                self.assertEqual(phases.GetTimeSamples(), [0.0, 0.5 * rate])
+                self.assertEqual(set(np.asarray(phases.Get(0.5 * rate))), {8})
+                self.assertEqual(
+                    bool(stage.GetPrimAtPath("/World/SlicerModel")), name == "all"
+                )
 
     def capture_cube(self) -> None:
         """Capture a closed 10 mm cube in place of the open fixture quad."""

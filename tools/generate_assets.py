@@ -33,7 +33,7 @@ def create_assets() -> None:
               fill="#e8f5f5", width=3)
     draw.line([left, middle, right], fill="#e8f5f5", width=3)
     draw.line([middle, bottom], fill="#e8f5f5", width=3)
-    icon_path = ROOT / "MONAIPhysioExportUSD/Resources/Icons/MONAIPhysioExportUSD.png"
+    icon_path = ROOT / "MONAIPhysioUSDViewer/Resources/Icons/MONAIPhysioUSDViewer.png"
     icon_path.parent.mkdir(parents=True, exist_ok=True)
     icon.save(icon_path)
 

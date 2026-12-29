@@ -4,8 +4,8 @@
 from __future__ import annotations
 
 import re
-import subprocess
 import tempfile
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -13,14 +13,17 @@ import qt
 import slicer
 from slicer.ScriptedLoadableModule import ScriptedLoadableModuleLogic
 
-from MONAIPhysioLib.snapshot import capture_model
+from MONAIPhysioLib.snapshot import (
+    capture_model,
+    capture_segment,
+    capture_volume,
+    join_frames,
+)
 from MONAIPhysioLib.runtime import (
     ensure_native_dependencies,
-    ensure_view_dependencies,
     installed_torch,
     monai_physio_problem,
     python_slicer,
-    start_viewer,
     torch_choices,
 )
 
@@ -29,7 +32,7 @@ PROGRESS_LINE = re.compile(r"^PROGRESS (\d{1,3})(?: (.*))?$")
 
 
 class MONAIPhysioLogic(ScriptedLoadableModuleLogic):
-    """Model discovery, capture and worker invocation independent of the GUI."""
+    """Scene discovery, capture and worker invocation independent of the GUI."""
 
     @staticmethod
     def visible_models() -> list[Any]:
@@ -48,9 +51,121 @@ class MONAIPhysioLogic(ScriptedLoadableModuleLogic):
             models.append(model)
         return models
 
+    @staticmethod
+    def visible_segments() -> list[tuple[Any, str]]:
+        """(segmentation, segment ID) of the segments that are visible in 3D,
+        also when Slicer has not computed their surface yet."""
+        segments = []
+        for segmentation in slicer.util.getNodesByClass("vtkMRMLSegmentationNode"):
+            display = segmentation.GetDisplayNode()
+            if (
+                segmentation.GetHideFromEditors()
+                or display is None
+                or not (display.GetVisibility() and display.GetVisibility3D())
+            ):
+                continue
+            segments += [
+                (segmentation, segment_id)
+                for segment_id in segmentation.GetSegmentation().GetSegmentIDs()
+                if display.GetSegmentVisibility(segment_id)
+                and display.GetSegmentVisibility3D(segment_id)
+            ]
+        return segments
+
+    @staticmethod
+    def shown_volumes() -> list[Any]:
+        """Volumes shown in the slice views, or by volume rendering."""
+        shown = []
+        for view in slicer.util.getNodesByClass("vtkMRMLSliceCompositeNode"):
+            shown += [
+                view.GetBackgroundVolumeID(),
+                view.GetForegroundVolumeID() if view.GetForegroundOpacity() else None,
+                view.GetLabelVolumeID() if view.GetLabelOpacity() else None,
+            ]
+        for display in slicer.util.getNodesByClass("vtkMRMLVolumeRenderingDisplayNode"):
+            if display.GetVisibility() and display.GetDisplayableNode() is not None:
+                shown.append(display.GetDisplayableNode().GetID())
+        return [
+            volume for volume in slicer.util.getNodesByClass("vtkMRMLVolumeNode")
+            if volume.GetID() in shown
+        ]
+
+    @staticmethod
+    def sequence_browser(node: Any) -> Optional[Any]:
+        """The sequence browser that changes a node or moves it, or None."""
+        changing = []
+        while node is not None:
+            changing.append(node)
+            node = node.GetParentTransformNode()
+        for browser in slicer.util.getNodesByClass("vtkMRMLSequenceBrowserNode"):
+            if browser.GetNumberOfItems() > 1 and any(
+                browser.IsProxyNodeID(node.GetID()) for node in changing
+            ):
+                return browser
+        return None
+
     def capture(self, model: Any, directory: Path) -> Path:
         """Capture one model's geometry and supported appearance without edits."""
         return capture_model(model, directory)
+
+    def capture_objects(
+        self, objects: list[tuple[str, Any, Callable[[Path], Path]]],
+        directory: Path, all_frames: bool = True,
+    ) -> tuple[list[Path], list[str]]:
+        """Capture objects as they are, or over all frames of their sequence.
+
+        Each object is a name, its node, and a function that captures it into a
+        folder. A sequence browser is stepped through its items, so an object is
+        captured as Slicer shows it, also when only a transform above it moves;
+        the browser then returns to its item. Frames follow each other at the
+        browser's playback rate. Returns the snapshots, and why objects were
+        left out.
+        """
+        browsers: dict[str, Any] = {}
+        groups: dict[str, list[int]] = {}
+        for index, (_, node, _) in enumerate(objects):
+            browser = self.sequence_browser(node) if all_frames else None
+            key = browser.GetID() if browser is not None else ""
+            browsers[key] = browser
+            groups.setdefault(key, []).append(index)
+        frames: dict[int, list[Path]] = {index: [] for index in range(len(objects))}
+        problems: dict[int, str] = {}
+
+        def capture_group(indices: list[int], frame: int) -> None:
+            for index in indices:
+                if index in problems:
+                    continue
+                name, _, capture = objects[index]
+                try:
+                    frames[index].append(
+                        capture(directory / f"object{index}" / f"frame{frame}")
+                    )
+                except Exception as exc:
+                    problems[index] = f"Skipped '{name}': {exc}"
+
+        times: dict[int, list[float]] = {}
+        with slicer.util.RenderBlocker():
+            for key, indices in groups.items():
+                browser = browsers[key]
+                if browser is None:
+                    capture_group(indices, 0)
+                    continue
+                shown = browser.GetSelectedItemNumber()
+                count = browser.GetNumberOfItems()
+                try:
+                    for frame in range(count):
+                        browser.SetSelectedItemNumber(frame)
+                        capture_group(indices, frame)
+                finally:
+                    browser.SetSelectedItemNumber(shown)
+                rate = browser.GetPlaybackRateFps()
+                for index in indices:
+                    times[index] = [frame / rate for frame in range(count)]
+        snapshots = [
+            join_frames(paths, times[index]) if index in times else paths[0]
+            for index, paths in frames.items() if index not in problems
+        ]
+        return snapshots, [problems[index] for index in sorted(problems)]
 
     @staticmethod
     def worker_arguments(
@@ -80,7 +195,7 @@ class MONAIPhysioLogic(ScriptedLoadableModuleLogic):
 
 
 class MONAIPhysioHelper:
-    """Common widget parts: setup button, model choice, worker process, log.
+    """Common widget parts: setup button, scene choice, worker process, log.
 
     The layout follows Slicer's CLI modules (e.g. Model Maker): parameter
     sections in collapsible boxes, then a progress bar and a bottom row with
@@ -116,21 +231,17 @@ class MONAIPhysioHelper:
         self.resolution = 2.0
         # Whether setup also installs the aortic flow's packages.
         self.flow_setup = False
+        # Whether setup also installs the USD viewer's packages.
+        self.view_setup = False
         self.done_message = "Done. Open or reference the USD asset in Omniverse."
         self._partial = ""  # incomplete last line of worker output
         self._finished_success = False
         self._notify_timer = qt.QTimer()
         self._notify_timer.setSingleShot(True)
         self._notify_timer.timeout.connect(self._notify_finished)
-        # Viewers opened from this module: (process, its log file, USD file).
-        self.viewers: list[tuple[subprocess.Popen[bytes], Path, Path]] = []
-        self._viewer_timer = qt.QTimer()
-        self._viewer_timer.setInterval(1000)
-        self._viewer_timer.timeout.connect(self._check_viewers)
 
-    def build_header(self, layout: Any, with_models: bool = True) -> None:
-        """PyTorch choice and setup button first, a large gap, then the
-        one-or-all model choice."""
+    def build_header(self, layout: Any) -> None:
+        """PyTorch choice and setup button, then a large gap."""
         torch_row = qt.QFormLayout()
         layout.addLayout(torch_row)
         self.torch_build = qt.QComboBox()
@@ -150,16 +261,22 @@ class MONAIPhysioHelper:
         torch_row.addRow("PyTorch", self.torch_build)
         self.setup_button = qt.QPushButton(
             "Set up MONAI-Physio for Flow Simulation" if self.flow_setup
+            else "Set up MONAI-Physio USD Viewer" if self.view_setup
             else "Set up MONAI-Physio in Slicer..."
         )
         self.setup_button.clicked.connect(self._setup_dependencies)
         layout.addWidget(self.setup_button)
         layout.addSpacing(60)
-        if not with_models:
-            return
-        models = self.section(layout, "Models")
-        self.export_all = qt.QCheckBox("Export all visible surface models")
+
+    def build_scene(self, layout: Any) -> None:
+        """The choice of what in the scene run() converts."""
+        models = self.section(layout, "Scene")
+        self.export_all = qt.QCheckBox("Convert everything visible")
         self.export_all.checked = True
+        self.export_all.toolTip = (
+            "The visible models and segments, and the volumes below. "
+            "Uncheck to convert a single model."
+        )
         # A row layout, so modules can add widgets after the checkbox.
         self.export_all_row = qt.QHBoxLayout()
         self.export_all_row.addWidget(self.export_all)
@@ -173,6 +290,22 @@ class MONAIPhysioHelper:
         self.model.enabled = False
         self.export_all.toggled.connect(lambda all_: self.model.setEnabled(not all_))
         models.addRow("Single model", self.model)
+        self.volumes = qt.QCheckBox("Include the volumes shown in the slice views")
+        self.volumes.checked = True
+        self.volumes.toolTip = (
+            "Written with all their voxels, and also when shown by volume "
+            "rendering. The viewer shows slices of them."
+        )
+        self.export_all.toggled.connect(self.volumes.setEnabled)
+        models.addRow(self.volumes)
+        self.all_frames = qt.QCheckBox("Include all frames of sequences")
+        self.all_frames.checked = True
+        self.all_frames.toolTip = (
+            "Objects that a sequence browser changes or moves are written for "
+            "every item, at the browser's playback rate. Uncheck to write the "
+            "shown item only. A long 4D volume makes a large file."
+        )
+        models.addRow(self.all_frames)
 
     @staticmethod
     def section(layout: Any, title: str) -> Any:
@@ -234,81 +367,25 @@ class MONAIPhysioHelper:
         row.addWidget(self.apply_button)
         self.add_action_button(self.apply_button)
 
-    def build_viewer_row(
+    def build_view_button(
         self, form: Any, written: Callable[[], Optional[Path]]
     ) -> None:
-        """Add buttons that open the USD file written() names, or a chosen one."""
-        self._written_usd = written
+        """Add a button that shows the USD file written() names in the viewer
+        module, to which Slicer switches."""
+
+        def view() -> None:
+            usd = written()
+            slicer.util.selectModule("MONAIPhysioUSDViewer")
+            if usd is not None and usd.is_file():
+                slicer.util.getModuleWidget("MONAIPhysioUSDViewer").view_file(usd)
+
         self.view_button = qt.QPushButton("View USD")
         self.view_button.toolTip = (
-            "Open the written USD file in MONAI-Physio's viewer, in a window of "
-            "its own. The viewer shows the file again when it is rewritten. The "
-            "first use asks to install the viewer's packages."
+            "Switch to the MONAI-Physio USD Viewer module and open the USD file "
+            "of the last run there"
         )
-        self.view_button.clicked.connect(self._view_written)
-        self.view_other_button = qt.QPushButton("View another file...")
-        self.view_other_button.toolTip = "Choose a USD file and open it in the viewer"
-        self.view_other_button.clicked.connect(self._view_other)
-        row = qt.QHBoxLayout()
-        row.addWidget(self.view_button)
-        row.addWidget(self.view_other_button)
-        row.addStretch(1)
-        form.addRow("Viewer", row)
-
-    def _view_written(self) -> None:
-        usd = self._written_usd()
-        if usd is None or not usd.is_file():
-            slicer.util.errorDisplay(
-                "No USD file has been written yet. Run the module with Apply "
-                "first, or use 'View another file...'."
-            )
-            return
-        self.view_usd(usd)
-
-    def _view_other(self) -> None:
-        usd = self._written_usd()
-        path = qt.QFileDialog.getOpenFileName(
-            slicer.util.mainWindow(), "View USD", str(usd.parent) if usd else "",
-            "USD (*.usd *.usda *.usdc)",
-        )
-        if path:
-            self.view_usd(Path(path))
-
-    def view_usd(self, usd: Path) -> None:
-        """Open a USD file in the viewer; a failed start is reported."""
-        try:
-            if not ensure_view_dependencies(self.log.appendPlainText):
-                return
-            with tempfile.NamedTemporaryFile(
-                prefix="monai-physio-view-", suffix=".log", delete=False
-            ) as output:
-                log = Path(output.name)
-                process = start_viewer(usd, output)
-        except Exception as exc:
-            self.log.appendPlainText(str(exc))
-            slicer.util.errorDisplay(f"The viewer could not be started: {exc}")
-            return
-        self.log.appendPlainText(
-            f"Opening {usd} in the viewer; its window can take half a minute."
-        )
-        self.viewers.append((process, log, usd))
-        self._viewer_timer.start()
-
-    def _check_viewers(self) -> None:
-        """Forget the viewers that were closed, and report those that failed."""
-        ended = [viewer for viewer in self.viewers if viewer[0].poll() is not None]
-        self.viewers = [viewer for viewer in self.viewers if viewer not in ended]
-        if not self.viewers:
-            self._viewer_timer.stop()
-        for process, log, usd in ended:
-            message = log.read_text(encoding="utf-8", errors="replace").strip()
-            log.unlink(missing_ok=True)
-            if process.returncode:
-                self.log.appendPlainText(message)
-                slicer.util.errorDisplay(
-                    f"The viewer of {usd} stopped with an error.",
-                    detailedText=message,
-                )
+        self.view_button.clicked.connect(view)
+        form.addRow("Viewer", self.view_button)
 
     def auto_run_option(self, key: str) -> bool:
         action = self.auto_run_actions.get(key)
@@ -326,7 +403,8 @@ class MONAIPhysioHelper:
         changing = bool(build) and build != installed_torch()
         try:
             if ensure_native_dependencies(
-                build, self.log.appendPlainText, flow=self.flow_setup
+                build, self.log.appendPlainText, flow=self.flow_setup,
+                view=self.view_setup,
             ):
                 self.log.appendPlainText(
                     "Dependency setup completed. Restart Slicer before running "
@@ -345,7 +423,7 @@ class MONAIPhysioHelper:
             )
 
     def run(self, output: Path, quiet: bool = False) -> None:
-        """Capture the chosen models and convert them in the worker process.
+        """Capture the chosen objects and convert them in the worker process.
 
         An existing output file is replaced. quiet logs problems instead of
         raising a dialog, for unattended auto-updates.
@@ -354,28 +432,25 @@ class MONAIPhysioHelper:
             return
         try:
             python = python_slicer()
-            if self.export_all.checked:
-                models = self.logic.visible_models()
-                if not models:
-                    raise ValueError("No visible surface models to export.")
-            else:
-                models = [self.model.currentNode()]
+            objects = self._chosen_objects()
             self.log.clear()
             self.work = tempfile.TemporaryDirectory(prefix="slicer-monai-physio-")
-            work = Path(self.work.name)
-            snapshots = []
-            for index, model in enumerate(models):
-                try:
-                    snapshots.append(self.logic.capture(model, work / f"model{index}"))
-                except Exception as exc:
-                    if not self.export_all.checked:
-                        raise
-                    name = model.GetName() if model else "?"
-                    self.log.appendPlainText(f"Skipped '{name}': {exc}")
+            # Volume meshes of different frames would share no topology.
+            all_frames = self.all_frames.checked and self.mesh_type == "surface"
+            if self.all_frames.checked and not all_frames:
+                self.log.appendPlainText(
+                    "Tetrahedra and hexahedra are made of the shown frame only."
+                )
+            with slicer.util.WaitCursor():
+                snapshots, problems = self.logic.capture_objects(
+                    objects, Path(self.work.name), all_frames
+                )
+            for problem in problems:
+                self.log.appendPlainText(problem)
             if not snapshots:
-                raise ValueError("None of the visible models could be exported.")
+                raise ValueError("Nothing could be converted. " + " ".join(problems))
             self.log.appendPlainText(
-                f"Exporting {len(snapshots)} model(s). Phong lighting is "
+                f"Converting {len(snapshots)} object(s). Phong lighting is "
                 "approximated by USD Preview Surface. Geometry and world "
                 "placement are preserved; transforms are baked."
             )
@@ -391,6 +466,34 @@ class MONAIPhysioHelper:
             else:
                 slicer.util.errorDisplay(str(exc))
             self._notify(False)
+
+    def _chosen_objects(self) -> list[tuple[str, Any, Callable[[Path], Path]]]:
+        """The objects to convert, for MONAIPhysioLogic.capture_objects()."""
+        logic = self.logic
+        if not self.export_all.checked:
+            model = self.model.currentNode()
+            if model is None:
+                raise ValueError("Select a model to convert.")
+            return [(model.GetName(), model, partial(logic.capture, model))]
+        objects: list[tuple[str, Any, Callable[[Path], Path]]] = [
+            (model.GetName(), model, partial(logic.capture, model))
+            for model in logic.visible_models()
+        ]
+        objects += [
+            (
+                node.GetSegmentation().GetSegment(segment_id).GetName(), node,
+                partial(capture_segment, node, segment_id),
+            )
+            for node, segment_id in logic.visible_segments()
+        ]
+        if self.volumes.checked:
+            objects += [
+                (volume.GetName(), volume, partial(capture_volume, volume))
+                for volume in logic.shown_volumes()
+            ]
+        if not objects:
+            raise ValueError("Nothing visible in the scene to convert.")
+        return objects
 
     def start_worker(
         self, python: Path, arguments: list[str],
@@ -532,7 +635,6 @@ class MONAIPhysioHelper:
         """Stop the worker before removing its snapshot files."""
         self.on_finished = None
         self._notify_timer.stop()
-        self._viewer_timer.stop()  # The viewers themselves stay open.
         process = self.process
         if process is not None:
             process.kill()

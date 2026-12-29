@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Convert a Slicer model snapshot with the public MONAI-Physio converter.
+"""Convert snapshots of a Slicer scene with MONAI-Physio's public converters.
 
 Run with Slicer's PythonSlicer or an external MONAI-Physio Python::
 
@@ -43,11 +43,17 @@ def progress(percent: float, message: str) -> None:
     print(f"PROGRESS {int(round(percent))} {message}", flush=True)
 
 
-def _display_primvars(mesh: Any, metadata: dict[str, Any]) -> None:
-    """Write the captured Slicer colors and opacity as display primvars."""
-    import numpy as np
-    from pxr import Vt
+def _display_primvars(
+    mesh: Any, metadata: dict[str, Any], time: Optional[float] = None
+) -> None:
+    """Write the captured Slicer colors and opacity as display primvars.
 
+    time is the time code of a frame; without one the values always hold.
+    """
+    import numpy as np
+    from pxr import Usd, Vt
+
+    when = Usd.TimeCode.Default() if time is None else Usd.TimeCode(time)
     display = metadata["display"]
     rgba = metadata.get("rgba")
     interpolation = metadata.get("color_interpolation", "constant")
@@ -58,8 +64,8 @@ def _display_primvars(mesh: Any, metadata: dict[str, Any]) -> None:
         raise ValueError("Captured RGBA colors must be a finite N by 4 array.")
     expected = {
         "constant": lambda: 1,
-        "vertex": lambda: len(mesh.GetPointsAttr().Get()),
-        "uniform": lambda: len(mesh.GetFaceVertexCountsAttr().Get()),
+        "vertex": lambda: len(mesh.GetPointsAttr().Get(when)),
+        "uniform": lambda: len(mesh.GetFaceVertexCountsAttr().Get(when)),
     }
     if interpolation not in expected or len(colors) != expected[interpolation]():
         raise ValueError("Captured colors do not match the exported mesh topology.")
@@ -67,9 +73,30 @@ def _display_primvars(mesh: Any, metadata: dict[str, Any]) -> None:
     rgb = np.clip(colors[:, :3], 0, 1)
     linear = np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
     opacity = np.clip(colors[:, 3] * display["opacity"], 0, 1)
-    mesh.CreateDisplayColorPrimvar(interpolation).Set(Vt.Vec3fArray.FromNumpy(linear))
+    mesh.CreateDisplayColorPrimvar(interpolation).Set(
+        Vt.Vec3fArray.FromNumpy(linear), when
+    )
     mesh.CreateDisplayOpacityPrimvar(interpolation).Set(
-        Vt.FloatArray.FromNumpy(opacity)
+        Vt.FloatArray.FromNumpy(opacity), when
+    )
+
+
+def _color_by_value(prim: Any, metadata: dict[str, Any]) -> None:
+    """Have MONAI-Physio's viewer color a surface by the value Slicer shows.
+
+    The viewer draws one display color per surface, and colors by values itself.
+    """
+    from monai_physio.convert_vtk_to_usd import sanitize_primvar_name
+    from monai_physio.usd_schema import write_attributes
+    from pxr import Gf
+
+    if not metadata.get("color_by"):
+        return
+    field = sanitize_primvar_name(metadata["color_by"])
+    write_attributes(prim, "PhysioSurfaceDisplayAPI", {"color_by": field})
+    write_attributes(
+        prim, "PhysioFieldAPI",
+        {"display_range": Gf.Vec2d(*metadata["color_range"])}, instance=field,
     )
 
 
@@ -463,6 +490,93 @@ def _volume_mesh(
     return mesh
 
 
+def _read_surface(snapshot: Path) -> tuple[dict[str, Any], Any]:
+    """A snapshot's metadata, and its surface in LPS millimeters."""
+    import pyvista as pv
+    import vtk
+
+    metadata = json.loads(snapshot.read_text(encoding="utf-8"))
+    if metadata.get("version") != 1:
+        raise ValueError("Unsupported Slicer snapshot version.")
+    mesh = pv.read(snapshot.parent / metadata["mesh"])
+    if not isinstance(mesh, pv.PolyData) or not mesh.n_points or not mesh.n_cells:
+        raise ValueError("Snapshot must contain a nonempty polygonal surface.")
+    transform = vtk.vtkTransform()
+    transform.Scale(-1, -1, 1)
+    transformed = vtk.vtkTransformPolyDataFilter()
+    transformed.SetInputData(mesh)
+    transformed.SetTransform(transform)
+    transformed.Update()
+    return metadata, transformed.GetOutput()
+
+
+def _animate(
+    stage: Any, mesh: Any, frames: list[dict[str, Any]], slicer_colors: bool
+) -> None:
+    """Write the points, normals, values and colors of each frame of a surface.
+
+    The faces are written per frame only if they differ between frames.
+    """
+    import pyvista as pv
+    from monai_physio.convert_vtk_to_usd import (
+        ConversionSettings,
+        MaterialManager,
+        UsdMeshConverter,
+        read_vtk_file,
+    )
+
+    rate = stage.GetTimeCodesPerSecond()
+    codes = [frame["time_s"] * rate for frame in frames]
+    metadatas, meshes = [], []
+    with tempfile.TemporaryDirectory(prefix="slicer-usd-frames-") as work:
+        path = Path(work) / "frame.vtp"
+        for frame in frames:
+            metadata, surface = _read_surface(Path(frame["snapshot"]))
+            pv.wrap(surface).save(path)
+            metadatas.append(metadata)
+            meshes.append(read_vtk_file(path))
+    writer = UsdMeshConverter(
+        stage, ConversionSettings(triangulate_meshes=False), MaterialManager(stage)
+    )
+    writer.create_time_varying_mesh(
+        meshes, str(mesh.GetPath()), codes, bind_material=False
+    )
+    if slicer_colors and any("rgba" in metadata for metadata in metadatas):
+        for code, metadata in zip(codes, metadatas):
+            _display_primvars(mesh, metadata, code)
+    if not stage.HasAuthoredTimeCodeRange():
+        stage.SetStartTimeCode(codes[0])
+        stage.SetEndTimeCode(codes[-1])
+    stage.SetEndTimeCode(max(stage.GetEndTimeCode(), codes[-1]))
+
+
+def _add_volumes(snapshots: list[Path], destination: Path) -> None:
+    """Add images, or time series of them, to a USD file, which may be new."""
+    from monai_physio import ConvertImageToUSD
+    from monai_physio.convert_vtk_to_usd import sanitize_primvar_name
+
+    metadatas = [json.loads(s.read_text(encoding="utf-8")) for s in snapshots]
+    names = _prim_names([sanitize_primvar_name(m["name"]) for m in metadatas])
+    for index, (name, metadata, snapshot) in enumerate(
+        zip(names, metadatas, snapshots)
+    ):
+        progress(95, f"Writing volume '{metadata['name']}'")
+        frames = metadata.get("frames") or [{"snapshot": str(snapshot)}]
+        convert = ConvertImageToUSD(
+            name,
+            [Path(f["snapshot"]).parent / metadata["volume"] for f in frames],
+            [f["time_s"] for f in frames] if len(frames) > 1 else None,
+        )
+        if metadata["labelmap"]:
+            convert.set_quantity("label", "1", role="labelmap")
+        # Slices of several images would cover each other: show the first.
+        convert.set_display(
+            planes=() if index else ("coronal",),
+            window=tuple(metadata["window"]) if metadata["window"] else None,
+        )
+        convert.add_to_usd(destination)
+
+
 def _convert(
     snapshots: list[Path], destination: Path, colors: str = "slicer",
     mesh_type: str = "surface", resolution: float = DEFAULT_RESOLUTION_MM,
@@ -484,29 +598,19 @@ def _convert(
     one color per model, as Slicer's per-point or per-cell colors do not
     map onto the new cells. A model too small or thin for one element is
     left out and named in the output; if no model can be meshed, ValueError.
+
+    A snapshot with "frames" is a surface that changes over time; its frames
+    become time samples (see _animate).
     """
-    import pyvista as pv
-    import vtk
     from pxr import UsdGeom
 
     from monai_physio.convert_vtk_to_usd import ConvertVTKToUSD
 
     metadatas, polydata = [], []
     for snapshot in snapshots:
-        metadata = json.loads(snapshot.read_text(encoding="utf-8"))
-        if metadata.get("version") != 1:
-            raise ValueError("Unsupported Slicer snapshot version.")
-        mesh = pv.read(snapshot.parent / metadata["mesh"])
-        if not isinstance(mesh, pv.PolyData) or not mesh.n_points or not mesh.n_cells:
-            raise ValueError("Snapshot must contain a nonempty polygonal surface.")
-        transform = vtk.vtkTransform()
-        transform.Scale(-1, -1, 1)
-        transformed = vtk.vtkTransformPolyDataFilter()
-        transformed.SetInputData(mesh)
-        transformed.SetTransform(transform)
-        transformed.Update()
+        metadata, surface = _read_surface(snapshot)
         metadatas.append(metadata)
-        polydata.append(transformed.GetOutput())
+        polydata.append(surface)
     names = _prim_names([m["name"] for m in metadatas])
     converter = ConvertVTKToUSD(
         data_basename="SlicerModel",
@@ -581,6 +685,7 @@ def _convert(
         if not prim.IsValid() or not prim.IsA(UsdGeom.PointBased):
             raise RuntimeError(f"Expected a model mesh at /World/SlicerModel/{name}.")
         mesh = UsdGeom.PointBased(prim)
+        frames = metadata.pop("frames", None)
         if anatomy is not None:
             chosen, how = _anatomy_material(anatomy, mesh, metadata, groups)
             prim.SetCustomDataByKey("monai_physio:anatomy", chosen)
@@ -594,6 +699,10 @@ def _convert(
             if mesh_type != "surface":
                 metadata = {k: v for k, v in metadata.items() if k != "rgba"}
             _material(stage, mesh, metadata, slicer_looks)
+            if mesh_type == "surface":
+                _color_by_value(prim, metadata)
+        if frames:
+            _animate(stage, UsdGeom.Mesh(prim), frames, anatomy is None)
         prim.SetDisplayName(metadata["name"])
         prim.SetCustomDataByKey(
             "slicer:metadata", json.dumps(metadata, ensure_ascii=True)
@@ -617,7 +726,8 @@ def export_snapshots(
     resolution: float = DEFAULT_RESOLUTION_MM,
 ) -> Path:
     """Export one or more snapshots to a single USD, atomically replacing only
-    when authorized. Models become sibling meshes under /World/SlicerModel.
+    when authorized. Surfaces become sibling meshes under /World/SlicerModel, and
+    volumes images under /World/Images.
 
     colors is "slicer" (each model's Slicer display color via USD Preview
     Surface) or "anatomy" (MONAI-Physio's anatomy material for its name).
@@ -629,7 +739,7 @@ def export_snapshots(
     if not resolution > 0:
         raise ValueError("The resolution must be a positive number of mm.")
     if not snapshots:
-        raise ValueError("No model snapshots to export.")
+        raise ValueError("No snapshots to export.")
     if output.suffix.lower() not in {".usd", ".usda", ".usdc"}:
         raise ValueError("Output must end in .usd, .usda, or .usdc.")
     if output.exists() and not overwrite:
@@ -638,7 +748,15 @@ def export_snapshots(
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="slicer-usd-", dir=output.parent) as work:
         temporary = Path(work) / output.name
-        _convert(snapshots, temporary, colors, mesh_type, resolution)
+        volumes = [
+            s for s in snapshots
+            if "volume" in json.loads(s.read_text(encoding="utf-8"))
+        ]
+        surfaces = [s for s in snapshots if s not in volumes]
+        if surfaces:
+            _convert(surfaces, temporary, colors, mesh_type, resolution)
+        if volumes:
+            _add_volumes(volumes, temporary)
         _place(temporary, output, overwrite)
     return output
 

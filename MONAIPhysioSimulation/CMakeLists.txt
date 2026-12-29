@@ -1,7 +1,7 @@
 # Modified from Slicer's Scripted module template; see LICENSES/Slicer.txt.
 set(MODULE_NAME MONAIPhysioSimulation)
 
-# Shared code is MONAIPhysioLib, installed with MONAIPhysioExportUSD.
+# Shared code is MONAIPhysioLib, installed with MONAIPhysioUSDViewer.
 set(MODULE_PYTHON_SCRIPTS
   ${MODULE_NAME}.py
   )
