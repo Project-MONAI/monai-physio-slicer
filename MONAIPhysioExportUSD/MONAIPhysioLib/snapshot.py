@@ -53,6 +53,15 @@ def capture_model(model: Any, directory: Path) -> Path:
     triangles.Update()
     poly = vtk.vtkPolyData()
     poly.DeepCopy(triangles.GetOutput())
+    if _is_mirrored(transform, source.GetCenter()):
+        # Mirroring points leaves the polygons' vertex order as it was, which
+        # then winds clockwise from outside: USD would take the faces as inward.
+        reverse = vtk.vtkReverseSense()
+        reverse.SetInputData(poly)
+        reverse.ReverseCellsOn()
+        reverse.ReverseNormalsOff()  # the transform already mirrored these
+        reverse.Update()
+        poly.DeepCopy(reverse.GetOutput())
     if not poly.GetNumberOfPolys():
         raise ValueError("The model contains no surface faces.")
     names = vtk.vtkStringArray()
@@ -108,6 +117,18 @@ def capture_model(model: Any, directory: Path) -> Path:
     path = directory / "snapshot.json"
     path.write_text(json.dumps(metadata, ensure_ascii=True), encoding="utf-8")
     return path
+
+
+def _is_mirrored(transform: Any, point: Any) -> bool:
+    """Whether the transform swaps handedness, e.g. a reflection.
+
+    The sign of its Jacobian determinant is the same everywhere for an
+    invertible transform, so one point decides for non-linear ones too.
+    """
+    transform.Update()
+    derivative = [[0.0] * 3 for _ in range(3)]
+    transform.InternalTransformDerivative(point, [0.0] * 3, derivative)
+    return vtk.vtkMath.Determinant3x3(derivative) < 0
 
 
 def _capture_colors(poly: Any, display: Any, metadata: dict[str, Any]) -> None:

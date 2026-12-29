@@ -138,6 +138,42 @@ class CaptureTests(unittest.TestCase):
         for actual, wanted in zip(result.GetPoint(0), expected):
             self.assertAlmostEqual(actual, wanted, places=4)
 
+    def test_mirroring_transform_keeps_faces_outward(self) -> None:
+        sphere = vtk.vtkSphereSource()
+        sphere.SetRadius(10.0)
+        for scale in ((1, 1, 1), (-1, 1, 1), (-1, -1, 1), (-1, -1, -1)):
+            for with_normals in (True, False):
+                for interpolation in (0, 1):  # flat, Gouraud
+                    with self.subTest(
+                        scale=scale, normals=with_normals, interpolation=interpolation
+                    ):
+                        sphere.SetGenerateNormals(with_normals)
+                        sphere.Update()
+                        self.model.GetPolyData.return_value = sphere.GetOutput()
+                        self.display.GetInterpolation.return_value = interpolation
+                        transform = vtk.vtkTransform()
+                        transform.Translate(100, 200, 300)
+                        transform.Scale(*scale)
+                        self.model.GetParentTransformNode.return_value = transform
+                        _, result = self.capture()
+                        self.assert_outward(result, (100, 200, 300))
+
+    def assert_outward(self, poly: Any, center: Any) -> None:
+        """Every face's winding and every point normal points away from center."""
+        normals = poly.GetPointData().GetNormals()
+        for index in range(poly.GetNumberOfCells()):
+            points = poly.GetCell(index).GetPoints()
+            corners = [points.GetPoint(i) for i in range(3)]
+            normal = [0.0] * 3
+            vtk.vtkTriangle.ComputeNormal(*corners, normal)
+            outward = [c - o for c, o in zip(corners[0], center)]
+            self.assertGreater(vtk.vtkMath.Dot(normal, outward), 0)
+        for index in range(poly.GetNumberOfPoints()):
+            outward = [c - o for c, o in zip(poly.GetPoint(index), center)]
+            self.assertGreater(
+                vtk.vtkMath.Dot(normals.GetTuple3(index), outward), 0
+            )
+
     def test_cell_colors_follow_triangulation(self) -> None:
         values = vtk.vtkFloatArray()
         values.SetName("value")
