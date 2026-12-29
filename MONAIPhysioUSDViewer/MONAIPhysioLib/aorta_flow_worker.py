@@ -265,7 +265,7 @@ class Layout:
                       self.segmentation],
             "inflow": [self.inflow_json],
             "aorta": [self.aorta_labelmap, self.aorta_json],
-            "flow": [self.views_json, self.flow / "summary.json"],
+            "flow": [self.views_json, self.flow / "summary.json", self.flow_usd],
         }[step]
 
 

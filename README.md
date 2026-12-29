@@ -143,17 +143,22 @@ To view the scene:
    pick a **Single model**. Everything visible is:
    - the visible surface models;
    - the visible segments of segmentations, as closed surfaces;
-   - with **Include the volumes shown in the slice views**, those volumes, and
-     volumes shown by volume rendering. All voxels are written, and the viewer
+   - with **Include the volumes shown in the slice views**, those volumes, of
+     the views in the current layout or whose slice is shown in 3D, and volumes
+     shown by volume rendering. All voxels are written, and the viewer
      shows slices of them, starting with the coronal slice of the first volume.
 
    With **Include all frames of sequences**, whatever a sequence browser changes,
    or moves with a transform, is written for every item, at the browser's
    playback rate; otherwise the shown item is. Several browsers all start at
-   time 0. A long 4D volume makes a large file.
+   time 0. A long 4D volume makes a large file. Solid colors, opacity and
+   visibility that change over time are written, but MONAI-Physio's viewer does not
+   play these changes.
 
    What cannot be converted (lines, textures, color volumes, a nonlinear
-   transform on a volume, ...) is skipped with a log message.
+   transform on a volume, a volume that moves or changes its size from frame to
+   frame, an object that several sequence browsers change, a segment that some
+   frames lack, a clipped segmentation, ...) is skipped with a log message.
    **Download sample models** adds a scene of 88 segmented chest and abdomen
    models (80 MB, checksum-verified and cached; also in the **Sample Data**
    module under **Simulation**) to the current scene.
@@ -190,9 +195,10 @@ samples:
 AutoRun button is down, the file is re-written after a short pause. Its menu
 selects the triggers: **AutoRun on changed parameter** (scene choice, colors,
 mesh type, resolution, output file), **AutoRun on modified input** (a model,
-segmentation or volume, its display settings, its transform, or the set of them
-changes), and **AutoRun cancels running
-process** (otherwise a change during an export queues one more run). This
+segmentation or volume, its display settings, its transform, the set of them,
+or the volumes shown change), and **AutoRun cancels running
+process** (otherwise a change during an export queues one more run). While a
+sequence plays, AutoRun waits until it stops. This
 writes a file; it is not Live Sync into a running Omniverse app.
 
 **Colors and materials** chooses how exported objects look:
@@ -217,10 +223,11 @@ writes a file; it is not Live Sync into a running Omniverse app.
   renders in Omniverse/RTX; Slicer opacity is kept only as the display opacity
   primvar.
 
-**Mesh** chooses the geometry written for each model:
+**Mesh** chooses the geometry written for each model. With tetrahedra or
+hexahedra, only the shown frame of the scene is converted, also of its volumes:
 
 - **Surface** (default) writes the model's own polygons.
-- **Tetrahedra** (of the shown frame only) fills each model with voxel elements of the **Sampling
+- **Tetrahedra** fills each model with voxel elements of the **Sampling
   resolution** (mm) and writes a `UsdGeom.TetMesh`, with its surface faces, for
   simulation (e.g. deformable bodies). Each voxel inside the model becomes six
   tetrahedra that share faces with their neighbors' (a conforming mesh). The
@@ -230,7 +237,7 @@ writes a file; it is not Live Sync into a running Omniverse app.
   0.75 mm to 0.07 mm off the surface on average. Cells lying entirely on a flat
   face that matches the voxel grid exactly (e.g. an axis-aligned box) are
   dropped by that step.
-- **Hexahedra** (of the shown frame only) writes the same voxels as hexahedra. USD has no hexahedral
+- **Hexahedra** writes the same voxels as hexahedra. USD has no hexahedral
   prim, so each model is a `UsdGeom.Mesh` of its boundary quads that holds every
   point, with the cells in the custom `int[]` attribute
   `physio:hexVertexIndices` (8 point indices per cell, in VTK_HEXAHEDRON order).

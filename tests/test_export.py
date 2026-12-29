@@ -62,7 +62,7 @@ def model_fixture() -> tuple[Any, Any, Any]:
         "Lighting": 1, "Interpolation": 1, "ScalarVisibility": 0,
         "ScalarRange": (0.0, 1.0), "ScalarRangeFlag": 0,
         "ActiveScalarName": "value", "ActiveAttributeLocation": 0,
-        "ColorNode": None,
+        "ColorNode": None, "FolderDisplayOverrideAllowed": 0,
     }
     for key, value in defaults.items():
         getattr(display, "Get" + key).return_value = value
@@ -195,6 +195,27 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(len(metadata["rgba"]), result.GetNumberOfPolys())
         self.assertEqual(metadata["rgba"][0], metadata["rgba"][1])
         self.assertAlmostEqual(metadata["rgba"][0][3], 0.8, places=2)
+
+    def test_whole_numbers_of_volumes_are_kept(self) -> None:
+        for value, kind in (
+            (-1000, vtk.VTK_SHORT), (2**24, vtk.VTK_FLOAT), (2**24 + 1, vtk.VTK_DOUBLE)
+        ):
+            with self.subTest(value=value):
+                image = vtk.vtkImageData()
+                image.SetDimensions(2, 2, 2)
+                image.AllocateScalars(vtk.VTK_INT, 1)
+                image.GetPointData().GetScalars().Fill(value)
+                kept = snapshot_module._supported_voxels(image)
+                self.assertEqual(kept.GetScalarType(), kind)
+                self.assertEqual(kept.GetScalarRange(), (value, value))
+
+    def test_whole_numbers_that_would_be_rounded_are_refused(self) -> None:
+        image = vtk.vtkImageData()
+        image.SetDimensions(2, 2, 2)
+        image.AllocateScalars(vtk.VTK_LONG_LONG, 1)
+        image.GetPointData().GetScalars().Fill(2**53 + 2)
+        with self.assertRaisesRegex(ValueError, "too large"):
+            snapshot_module._supported_voxels(image)
 
     def test_direct_rgba_without_lookup_table(self) -> None:
         values = vtk.vtkUnsignedCharArray()
@@ -371,15 +392,258 @@ class UsdRoundTripTests(unittest.TestCase):
                     json.loads(prim.GetCustomDataByKey("slicer:metadata")),
                 )
 
-    def volume(self, name: str, value: int, folder: str) -> Path:
+    def test_moving_surface_keeps_its_display(self) -> None:
+        from pxr import Usd, UsdGeom
+
+        paths = []
+        self.poly.GetPointData().SetScalars(vtk.vtkUnsignedCharArray())
+        colors = self.poly.GetPointData().GetScalars()
+        colors.SetName("RGB")
+        colors.SetNumberOfComponents(3)
+        for _ in range(self.poly.GetNumberOfPoints()):
+            colors.InsertNextTuple3(0, 255, 0)
+        for frame in range(2):
+            paths.append(
+                snapshot_module.capture_model(self.model, self.path / f"f{frame}")
+            )
+        with redirect_stdout(io.StringIO()):
+            output = worker.export_snapshots(
+                [snapshot_module.join_frames(paths, [0.0, 0.5])],
+                self.path / "display.usdc",
+            )
+        stage = Usd.Stage.Open(str(output))
+        (prim,) = stage.GetPrimAtPath("/World/SlicerModel").GetChildren()
+        mesh = UsdGeom.Mesh(prim)
+        self.assertFalse(mesh.GetDoubleSidedAttr().Get())  # backfaces are culled
+        shown = mesh.GetDisplayColorPrimvar()
+        self.assertEqual(shown.GetInterpolation(), "constant")
+        self.assertEqual(shown.GetAttr().GetTimeSamples(), [])
+        self.assertEqual(len(shown.Get()), 1)
+
+    def test_moving_surface_that_changes_its_color(self) -> None:
+        from pxr import Usd, UsdGeom
+
+        paths = []
+        for frame, opacity in enumerate((1.0, 0.25)):
+            self.display.GetOpacity.return_value = opacity
+            paths.append(
+                snapshot_module.capture_model(self.model, self.path / f"f{frame}")
+            )
+        with redirect_stdout(io.StringIO()):
+            output = worker.export_snapshots(
+                [snapshot_module.join_frames(paths, [0.0, 0.5])],
+                self.path / "fading.usdc",
+            )
+        stage = Usd.Stage.Open(str(output))
+        (prim,) = stage.GetPrimAtPath("/World/SlicerModel").GetChildren()
+        opacity = UsdGeom.Mesh(prim).GetDisplayOpacityPrimvar()
+        self.assertEqual([list(opacity.Get(t)) for t in (0.0, 12.0)], [[1.0], [0.25]])
+
+    def test_moving_surface_that_is_colored_by_a_value_at_times(self) -> None:
+        from pxr import Usd, UsdGeom
+
+        values = vtk.vtkFloatArray()
+        values.SetName("value")
+        for value in range(self.poly.GetNumberOfPoints()):
+            values.InsertNextValue(value)
+        self.poly.GetPointData().AddArray(values)
+        self.display.GetScalarRange.return_value = (0.0, 3.0)
+        self.display.GetColorNode.return_value = Mock()
+        table = vtk.vtkLookupTable()
+        table.Build()
+        self.display.GetColorNode().GetScalarsToColors.return_value = table
+        paths = []
+        for frame, visible in enumerate((0, 1)):
+            self.display.GetScalarVisibility.return_value = visible
+            paths.append(
+                snapshot_module.capture_model(self.model, self.path / f"f{frame}")
+            )
+        with redirect_stdout(io.StringIO()):
+            output = worker.export_snapshots(
+                [snapshot_module.join_frames(paths, [0.0, 0.5])],
+                self.path / "colored.usdc",
+            )
+        stage = Usd.Stage.Open(str(output))
+        (prim,) = stage.GetPrimAtPath("/World/SlicerModel").GetChildren()
+        mesh = UsdGeom.Mesh(prim)
+        colors = mesh.GetDisplayColorPrimvar()
+        self.assertEqual(colors.GetInterpolation(), "vertex")
+        for time, different in ((Usd.TimeCode.Default(), 1), (0.0, 1), (12.0, 4)):
+            shown = [tuple(c) for c in colors.Get(time)]
+            self.assertEqual(len(shown), len(mesh.GetPointsAttr().Get(time)))
+            self.assertEqual(len(set(shown)), different)
+
+    def test_value_colors_have_the_range_of_all_frames(self) -> None:
+        from pxr import Usd
+
+        table = vtk.vtkLookupTable()
+        table.Build()
+        self.display.GetColorNode.return_value = Mock()
+        self.display.GetColorNode().GetScalarsToColors.return_value = table
+        self.display.GetScalarVisibility.return_value = 1
+        self.display.GetScalarRangeFlag.return_value = self.display.UseDataScalarRange
+        paths = []
+        for frame, scale in enumerate((1, 100)):
+            values = vtk.vtkFloatArray()
+            values.SetName("value")
+            for value in range(self.poly.GetNumberOfPoints()):
+                values.InsertNextValue(value * scale)
+            self.poly.GetPointData().Initialize()
+            self.poly.GetPointData().AddArray(values)
+            paths.append(
+                snapshot_module.capture_model(self.model, self.path / f"f{frame}")
+            )
+        with redirect_stdout(io.StringIO()):
+            output = worker.export_snapshots(
+                [snapshot_module.join_frames(paths, [0.0, 0.5])],
+                self.path / "range.usdc",
+            )
+        stage = Usd.Stage.Open(str(output))
+        (prim,) = stage.GetPrimAtPath("/World/SlicerModel").GetChildren()
+        ranges = [
+            tuple(a.Get()) for a in prim.GetAttributes()
+            if a.GetName().endswith("display_range") or "displayRange" in a.GetName()
+        ]
+        self.assertEqual(ranges, [(0.0, 300.0)])
+
+    def test_anatomy_colors_keep_a_changing_opacity(self) -> None:
+        from pxr import Usd, UsdGeom
+
+        paths = []
+        for frame, opacity in enumerate((1.0, 0.25)):
+            self.display.GetOpacity.return_value = opacity
+            paths.append(
+                snapshot_module.capture_model(self.model, self.path / f"f{frame}")
+            )
+        with redirect_stdout(io.StringIO()):
+            output = worker.export_snapshots(
+                [snapshot_module.join_frames(paths, [0.0, 0.5])],
+                self.path / "anatomy.usdc", colors="anatomy",
+            )
+        stage = Usd.Stage.Open(str(output))
+        (prim,) = stage.GetPrimAtPath("/World/SlicerModel").GetChildren()
+        shown = UsdGeom.Mesh(prim).GetDisplayOpacityPrimvar()
+        self.assertEqual([list(shown.Get(t)) for t in (0.0, 12.0)], [[1.0], [0.25]])
+
+    def test_values_that_some_frames_lack_are_left_out(self) -> None:
+        from pxr import Usd, UsdGeom
+
+        paths = []
+        for frame, names in enumerate((("always", "first"), ("always", "second"))):
+            data = self.poly.GetPointData()
+            data.Initialize()
+            for name in names:
+                values = vtk.vtkUnsignedCharArray()
+                values.SetName(name)
+                values.SetNumberOfTuples(self.poly.GetNumberOfPoints())
+                values.Fill(frame)
+                data.AddArray(values)
+            changing = (vtk.vtkIntArray, vtk.vtkFloatArray)[frame]()
+            changing.SetName("changing")
+            changing.SetNumberOfTuples(self.poly.GetNumberOfPoints())
+            changing.Fill(frame)
+            data.AddArray(changing)
+            text = vtk.vtkStringArray()
+            text.SetName("text")
+            text.SetNumberOfValues(self.poly.GetNumberOfPoints())
+            data.AddArray(text)
+            paths.append(
+                snapshot_module.capture_model(self.model, self.path / f"f{frame}")
+            )
+        log = io.StringIO()
+        with redirect_stdout(log):
+            output = worker.export_snapshots(
+                [snapshot_module.join_frames(paths, [0.0, 0.5])],
+                self.path / "values.usdc",
+            )
+        stage = Usd.Stage.Open(str(output))
+        (prim,) = stage.GetPrimAtPath("/World/SlicerModel").GetChildren()
+        fields = [
+            p.GetPrimvarName() for p in UsdGeom.PrimvarsAPI(prim).GetPrimvars()
+            if p.GetPrimvarName().startswith("physio:")
+        ]
+        self.assertEqual(sorted(fields), ["physio:Normals", "physio:always"])
+        self.assertIn("left out the values 'first'", log.getvalue())
+        self.assertIn("left out the values 'changing'", log.getvalue())
+        always = UsdGeom.PrimvarsAPI(prim).GetPrimvar("physio:always")
+        self.assertEqual([set(always.Get(t)) for t in (0.0, 12.0)], [{0}, {1}])
+
+    def test_moving_surface_that_is_hidden_at_first(self) -> None:
+        from pxr import Usd, UsdGeom
+
+        paths = []
+        for frame, visible in enumerate((False, True)):
+            self.display.GetVisibility.return_value = visible
+            paths.append(
+                snapshot_module.capture_model(self.model, self.path / f"f{frame}")
+            )
+        with redirect_stdout(io.StringIO()):
+            output = worker.export_snapshots(
+                [snapshot_module.join_frames(paths, [0.0, 0.5])],
+                self.path / "appearing.usdc",
+            )
+        stage = Usd.Stage.Open(str(output))
+        (prim,) = stage.GetPrimAtPath("/World/SlicerModel").GetChildren()
+        visibility = UsdGeom.Mesh(prim).GetVisibilityAttr()
+        self.assertEqual(
+            [visibility.Get(t) for t in (Usd.TimeCode.Default(), 0.0, 12.0)],
+            ["inherited", "invisible", "inherited"],
+        )
+
+    def test_colors_by_the_shown_one_of_the_arrays_with_a_name(self) -> None:
+        from pxr import Usd, UsdGeom
+
+        for data, count, value in (
+            (self.poly.GetPointData(), self.poly.GetNumberOfPoints(), 1.0),
+            (self.poly.GetCellData(), self.poly.GetNumberOfCells(), 2.0),
+        ):
+            values = vtk.vtkFloatArray()
+            values.SetName("Pressure")
+            for _ in range(count):
+                values.InsertNextValue(value)
+            data.AddArray(values)
+        # Both of these become "Pressure" too.
+        for name, value in (("Pressure ", 3.0), (" Pressure", 4.0)):
+            values = vtk.vtkFloatArray()
+            values.SetName(name)
+            for _ in range(self.poly.GetNumberOfPoints()):
+                values.InsertNextValue(value)
+            self.poly.GetPointData().AddArray(values)
+        self.display.GetScalarVisibility.return_value = 1
+        self.display.GetColorNode.return_value = types.SimpleNamespace(
+            GetScalarsToColors=vtk.vtkLookupTable
+        )
+        for name, location, value in (
+            ("Pressure", 0, 1.0), ("Pressure", 1, 2.0),
+            ("Pressure ", 0, 3.0), (" Pressure", 0, 4.0),
+        ):
+            with self.subTest(value=value), redirect_stdout(io.StringIO()):
+                self.display.GetActiveScalarName.return_value = name
+                self.display.GetActiveAttributeLocation.return_value = location
+                snapshot = snapshot_module.capture_model(
+                    self.model, self.path / f"l{value}"
+                )
+                output = worker.export_snapshots(
+                    [snapshot], self.path / f"arrays{value}.usdc"
+                )
+                stage = Usd.Stage.Open(str(output))
+                (prim,) = stage.GetPrimAtPath("/World/SlicerModel").GetChildren()
+                field = prim.GetAttribute("physio:surface_display:color_by").Get()
+                primvar = UsdGeom.PrimvarsAPI(prim).GetPrimvar(f"physio:{field}")
+                self.assertEqual(set(primvar.Get()), {value})
+
+    def volume(
+        self, name: str, value: int, folder: str, left: float = -10.0,
+        kind: str = "int16",
+    ) -> Path:
         """A snapshot of a 2 x 3 x 4 volume, as capture_volume() writes it."""
         import itk
         import numpy as np
 
         directory = self.path / folder
         directory.mkdir()
-        image = itk.image_from_array(np.full((4, 3, 2), value, dtype=np.int16))
-        image.SetOrigin((-10.0, -20.0, 30.0))
+        image = itk.image_from_array(np.full((4, 3, 2), value, dtype=kind))
+        image.SetOrigin((left, -20.0, 30.0))
         itk.imwrite(image, str(directory / "volume.mha"))
         path = directory / "snapshot.json"
         path.write_text(json.dumps({
@@ -420,6 +684,51 @@ class UsdRoundTripTests(unittest.TestCase):
                 self.assertEqual(
                     bool(stage.GetPrimAtPath("/World/SlicerModel")), name == "all"
                 )
+
+    def test_volume_frames_get_one_type(self) -> None:
+        import numpy as np
+        from pxr import Usd
+
+        # The name has no character that a USD name may have.
+        series = snapshot_module.join_frames([
+            self.volume("\u5fc3\u81d3", 30000, "short"),
+            self.volume("\u5fc3\u81d3", 40000, "float", kind="float32"),
+        ], [0.0, 0.5])
+        with redirect_stdout(io.StringIO()):
+            usd = worker.export_snapshots([series], self.path / "types.usdc")
+        stage = Usd.Stage.Open(str(usd))
+        (image,) = stage.GetPrimAtPath("/World/Images").GetChildren()
+        self.assertEqual(image.GetName(), "Volume")
+        voxels = image.GetAttribute("physio:image:voxels_float")
+        self.assertEqual(
+            [set(np.asarray(voxels.Get(t))) for t in voxels.GetTimeSamples()],
+            [{30000.0}, {40000.0}],
+        )
+
+    def test_volume_that_moves_is_skipped(self) -> None:
+        from pxr import Usd
+
+        moving = snapshot_module.join_frames(
+            [self.volume("Moved CT", 7, f"m{i}", left=10.0 * i) for i in range(2)],
+            [0.0, 0.5],
+        )
+        still = self.volume("Chest CT", 5, "still")
+        output = io.StringIO()
+        with redirect_stdout(output):
+            usd = worker.export_snapshots([moving, still], self.path / "some.usdc")
+        self.assertIn("Skipped 'Moved CT'", output.getvalue())
+        stage = Usd.Stage.Open(str(usd))
+        (image,) = stage.GetPrimAtPath("/World/Images").GetChildren()
+        self.assertEqual(image.GetName(), "Chest_CT")
+        # The first image that is written is the one whose slice is shown.
+        self.assertEqual(
+            list(image.GetAttribute("physio:image_display:planes").Get()), ["coronal"]
+        )
+        with redirect_stdout(io.StringIO()), self.assertRaisesRegex(
+            ValueError, "No volume could be converted"
+        ):
+            worker.export_snapshots([moving], self.path / "none.usdc")
+        self.assertFalse((self.path / "none.usdc").exists())
 
     def capture_cube(self) -> None:
         """Capture a closed 10 mm cube in place of the open fixture quad."""

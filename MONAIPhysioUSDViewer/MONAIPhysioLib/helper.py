@@ -11,6 +11,7 @@ from typing import Any, Callable, Optional
 
 import qt
 import slicer
+import vtk
 from slicer.ScriptedLoadableModule import ScriptedLoadableModuleLogic
 
 from MONAIPhysioLib.snapshot import (
@@ -31,6 +32,23 @@ from MONAIPhysioLib.runtime import (
 PROGRESS_LINE = re.compile(r"^PROGRESS (\d{1,3})(?: (.*))?$")
 
 
+def _visible_in_3d(node: Any, display: Any = None) -> bool:
+    """Whether a node, and the folders that it is in, are shown in 3D views.
+
+    display is the display node to look at, by default the first one.
+    """
+    display = display or node.GetDisplayNode()
+    return bool(
+        display is not None
+        and display.GetVisibility()
+        and display.GetVisibility3D()
+        and (
+            not display.GetFolderDisplayOverrideAllowed()
+            or slicer.vtkMRMLFolderDisplayNode.GetHierarchyVisibility(node)
+        )
+    )
+
+
 class MONAIPhysioLogic(ScriptedLoadableModuleLogic):
     """Scene discovery, capture and worker invocation independent of the GUI."""
 
@@ -39,11 +57,9 @@ class MONAIPhysioLogic(ScriptedLoadableModuleLogic):
         """Visible, non-hidden model nodes with a surface to export."""
         models = []
         for model in slicer.util.getNodesByClass("vtkMRMLModelNode"):
-            display = model.GetDisplayNode()
             if (
                 model.GetHideFromEditors()
-                or display is None
-                or not (display.GetVisibility() and display.GetVisibility3D())
+                or not _visible_in_3d(model)
                 or model.GetPolyData() is None
                 or not model.GetPolyData().GetNumberOfPoints()
             ):
@@ -57,13 +73,9 @@ class MONAIPhysioLogic(ScriptedLoadableModuleLogic):
         also when Slicer has not computed their surface yet."""
         segments = []
         for segmentation in slicer.util.getNodesByClass("vtkMRMLSegmentationNode"):
-            display = segmentation.GetDisplayNode()
-            if (
-                segmentation.GetHideFromEditors()
-                or display is None
-                or not (display.GetVisibility() and display.GetVisibility3D())
-            ):
+            if segmentation.GetHideFromEditors() or not _visible_in_3d(segmentation):
                 continue
+            display = segmentation.GetDisplayNode()
             segments += [
                 (segmentation, segment_id)
                 for segment_id in segmentation.GetSegmentation().GetSegmentIDs()
@@ -76,15 +88,37 @@ class MONAIPhysioLogic(ScriptedLoadableModuleLogic):
     def shown_volumes() -> list[Any]:
         """Volumes shown in the slice views, or by volume rendering."""
         shown = []
+        # A view keeps its volumes when a layout without it is chosen.
+        views = [
+            view.GetLayoutName()
+            for view in slicer.util.getNodesByClass("vtkMRMLSliceNode")
+            if view.IsMappedInLayout() or view.GetSliceVisible()
+        ]
         for view in slicer.util.getNodesByClass("vtkMRMLSliceCompositeNode"):
+            if view.GetLayoutName() not in views:
+                continue
+            opacity = view.GetForegroundOpacity()
+            if (
+                view.GetForegroundVolumeID()
+                and view.GetCompositing() == view.ReverseAlpha
+            ):
+                back, front = opacity > 0, opacity < 1
+            else:
+                back, front = True, opacity > 0
             shown += [
-                view.GetBackgroundVolumeID(),
-                view.GetForegroundVolumeID() if view.GetForegroundOpacity() else None,
+                view.GetBackgroundVolumeID() if back else None,
+                view.GetForegroundVolumeID() if front else None,
                 view.GetLabelVolumeID() if view.GetLabelOpacity() else None,
             ]
+            shown += [
+                view.GetNthLayerVolumeID(view.Layer_Last + index)
+                for index in range(view.GetNumberOfAdditionalLayers())
+                if view.GetNthLayerOpacity(view.Layer_Last + index)
+            ]
         for display in slicer.util.getNodesByClass("vtkMRMLVolumeRenderingDisplayNode"):
-            if display.GetVisibility() and display.GetDisplayableNode() is not None:
-                shown.append(display.GetDisplayableNode().GetID())
+            volume = display.GetDisplayableNode()
+            if volume is not None and _visible_in_3d(volume, display):
+                shown.append(volume.GetID())
         return [
             volume for volume in slicer.util.getNodesByClass("vtkMRMLVolumeNode")
             if volume.GetID() in shown
@@ -92,17 +126,50 @@ class MONAIPhysioLogic(ScriptedLoadableModuleLogic):
 
     @staticmethod
     def sequence_browser(node: Any) -> Optional[Any]:
-        """The sequence browser that changes a node or moves it, or None."""
+        """The sequence browser that changes a node, its display or its place.
+
+        None if there is no such browser. The display of a volume does not count.
+
+        Raises ValueError if its frames cannot be stepped through: if several
+        browsers change the node, whose items need not belong together, if the
+        browser is recording, which stops it from showing its items, or if its
+        playback rate is 0.
+        """
         changing = []
+        if not node.IsA("vtkMRMLVolumeNode"):
+            changing += [
+                node.GetNthDisplayNode(i) for i in range(node.GetNumberOfDisplayNodes())
+            ]
         while node is not None:
             changing.append(node)
             node = node.GetParentTransformNode()
-        for browser in slicer.util.getNodesByClass("vtkMRMLSequenceBrowserNode"):
-            if browser.GetNumberOfItems() > 1 and any(
-                browser.IsProxyNodeID(node.GetID()) for node in changing
-            ):
-                return browser
-        return None
+        browsers = [
+            browser
+            for browser in slicer.util.getNodesByClass("vtkMRMLSequenceBrowserNode")
+            if browser.GetNumberOfItems() > 1
+            and any(
+                browser.IsProxyNodeID(node.GetID())
+                and browser.GetPlayback(browser.GetSequenceNode(node))
+                for node in changing if node is not None
+            )
+        ]
+        if len(browsers) > 1:
+            names = ", ".join(f"'{browser.GetName()}'" for browser in browsers)
+            raise ValueError(
+                f"Several sequence browsers change it ({names}). Put its sequences "
+                "in one browser, or convert the shown frame only."
+            )
+        if browsers and browsers[0].GetRecordingActive():
+            raise ValueError(
+                f"The sequence browser '{browsers[0].GetName()}' is recording. "
+                "Stop the recording first."
+            )
+        if browsers and not browsers[0].GetPlaybackRateFps() > 0:
+            raise ValueError(
+                f"The playback rate of the sequence browser '{browsers[0].GetName()}' "
+                "is 0. Set the frames per second first."
+            )
+        return browsers[0] if browsers else None
 
     def capture(self, model: Any, directory: Path) -> Path:
         """Capture one model's geometry and supported appearance without edits."""
@@ -117,19 +184,24 @@ class MONAIPhysioLogic(ScriptedLoadableModuleLogic):
         Each object is a name, its node, and a function that captures it into a
         folder. A sequence browser is stepped through its items, so an object is
         captured as Slicer shows it, also when only a transform above it moves;
-        the browser then returns to its item. Frames follow each other at the
-        browser's playback rate. Returns the snapshots, and why objects were
-        left out.
+        the browser then returns to its item. Items of the sequences, and edits
+        of the shown item that its sequence does not save, are kept. Frames
+        follow each other at the browser's playback rate. Returns the snapshots,
+        and why objects were left out.
         """
         browsers: dict[str, Any] = {}
         groups: dict[str, list[int]] = {}
-        for index, (_, node, _) in enumerate(objects):
-            browser = self.sequence_browser(node) if all_frames else None
+        problems: dict[int, str] = {}
+        for index, (name, node, _) in enumerate(objects):
+            try:
+                browser = self.sequence_browser(node) if all_frames else None
+            except ValueError as exc:
+                problems[index] = f"Skipped '{name}': {exc}"
+                continue
             key = browser.GetID() if browser is not None else ""
             browsers[key] = browser
             groups.setdefault(key, []).append(index)
-        frames: dict[int, list[Path]] = {index: [] for index in range(len(objects))}
-        problems: dict[int, str] = {}
+        frames: dict[int, dict[int, Path]] = {i: {} for i in range(len(objects))}
 
         def capture_group(indices: list[int], frame: int) -> None:
             for index in indices:
@@ -137,8 +209,8 @@ class MONAIPhysioLogic(ScriptedLoadableModuleLogic):
                     continue
                 name, _, capture = objects[index]
                 try:
-                    frames[index].append(
-                        capture(directory / f"object{index}" / f"frame{frame}")
+                    frames[index][frame] = capture(
+                        directory / f"object{index}" / f"frame{frame}"
                     )
                 except Exception as exc:
                     problems[index] = f"Skipped '{name}': {exc}"
@@ -152,17 +224,55 @@ class MONAIPhysioLogic(ScriptedLoadableModuleLogic):
                     continue
                 shown = browser.GetSelectedItemNumber()
                 count = browser.GetNumberOfItems()
+                # Slicer adds an item to a sequence that saves changes wherever it
+                # has none for the shown one, and overwrites the edits of a node
+                # whose sequence does not save them. Undo both afterwards.
+                sequences = vtk.vtkCollection()
+                browser.GetSynchronizedSequenceNodes(sequences, True)
+                items: list[tuple[Any, set[str]]] = []
+                edited: list[tuple[Any, Any]] = []
+                looks: list[tuple[Any, Any]] = []
+                for sequence in sequences:
+                    node = browser.GetProxyNode(sequence)
+                    if browser.GetSaveChanges(sequence):
+                        items.append((sequence, _index_values(sequence)))
+                    elif browser.GetPlayback(sequence) and node is not None:
+                        copy = node.NewInstance()
+                        copy.CopyContent(node, True)
+                        edited.append((node, copy))
+                    # Slicer also resets the colors, opacity and visibility of
+                    # segments when it replaces them or a frame lacks them, unless
+                    # a sequence holds the display.
+                    if node is None or not node.IsA("vtkMRMLSegmentationNode"):
+                        continue
+                    look = node.GetDisplayNode()
+                    if look is not None and not browser.IsProxyNodeID(look.GetID()):
+                        copy = look.NewInstance()
+                        copy.CopyContent(look, True)
+                        looks.append((look, copy))
                 try:
-                    for frame in range(count):
+                    # The shown item first, before stepping discards its edits.
+                    # Then all in order: a gap may keep what the item before it showed.
+                    first = [shown] if 0 <= shown < count else []
+                    for step, frame in enumerate([*first, *range(count)]):
                         browser.SetSelectedItemNumber(frame)
-                        capture_group(indices, frame)
+                        for look, copy in looks:
+                            look.CopyContent(copy, True)
+                        if step == 0 or frame != shown:
+                            capture_group(indices, frame)
                 finally:
                     browser.SetSelectedItemNumber(shown)
+                    for sequence, values in items:
+                        for value in _index_values(sequence) - values:
+                            sequence.RemoveDataNodeAtValue(value)
+                    for node, copy in edited + looks:
+                        node.CopyContent(copy, True)
                 rate = browser.GetPlaybackRateFps()
                 for index in indices:
                     times[index] = [frame / rate for frame in range(count)]
         snapshots = [
-            join_frames(paths, times[index]) if index in times else paths[0]
+            join_frames([paths[frame] for frame in sorted(paths)], times[index])
+            if index in times else paths[0]
             for index, paths in frames.items() if index not in problems
         ]
         return snapshots, [problems[index] for index in sorted(problems)]
@@ -192,6 +302,13 @@ class MONAIPhysioLogic(ScriptedLoadableModuleLogic):
                 ["--mesh", mesh_type, "--resolution", f"{resolution:.6g}"]
             )
         return arguments
+
+
+def _index_values(sequence: Any) -> set[str]:
+    """The index values that a sequence has an item for."""
+    return {
+        sequence.GetNthIndexValue(i) for i in range(sequence.GetNumberOfDataNodes())
+    }
 
 
 class MONAIPhysioHelper:
@@ -439,7 +556,8 @@ class MONAIPhysioHelper:
             all_frames = self.all_frames.checked and self.mesh_type == "surface"
             if self.all_frames.checked and not all_frames:
                 self.log.appendPlainText(
-                    "Tetrahedra and hexahedra are made of the shown frame only."
+                    "With tetrahedra or hexahedra, only the shown frame of the "
+                    "scene is converted, also of its volumes."
                 )
             with slicer.util.WaitCursor():
                 snapshots, problems = self.logic.capture_objects(
