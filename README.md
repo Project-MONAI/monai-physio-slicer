@@ -65,7 +65,10 @@ it is a much smaller download.
 ## Downloads and first run
 
 Nothing is installed or downloaded when Slicer starts or the modules load.
-Downloads happen only on these actions:
+Opening the **MONAI-Physio USD Viewer** module prepares an installed viewer in
+the background for a few seconds (see
+[Viewing USD files and the scene](#viewing-usd-files-and-the-scene)). Downloads
+happen only on these actions:
 
 | Action | Downloads | From |
 | --- | --- | --- |
@@ -101,13 +104,13 @@ Then:
 2. Pick a build in the **PyTorch** menu if needed (see Requirements) and click
    **Set up MONAI-Physio in Slicer...**. In the USD viewer module the button is
    **Set up MONAI-Physio USD Viewer**, which also installs the viewer's
-   packages; in the aortic flow module it is
-   **Set up MONAI-Physio for Flow Simulation**, which also installs the flow
-   packages and needs a CUDA 12 or 13 build. Setup uses Slicer's Python package
-   manager and asks for confirmation before installing. Restart Slicer if
-   packages were installed or changed. The modules need exactly MONAI-Physio
-   **2026.12.1**; with another version installed, such as 2026.12.0, Apply
-   asks you to run setup, which updates it to 2026.12.1.
+   packages and then prepares the viewer (compiles its GPU kernels); in the
+   aortic flow module it is **Set up MONAI-Physio for Flow Simulation**, which
+   also installs the flow packages and needs a CUDA 12 or 13 build. Setup uses
+   Slicer's Python package manager and asks for confirmation before installing.
+   Restart Slicer if packages were installed or changed. The modules need
+   exactly MONAI-Physio **2026.12.1**; with another version installed, such as
+   2026.12.0, Apply asks you to run setup, which updates it to 2026.12.1.
 3. Work runs in Slicer's bundled `PythonSlicer`, using the same installed
    Python packages as Slicer while keeping the UI responsive.
 
@@ -172,8 +175,11 @@ To view the scene:
    units or axes, apply the corresponding scale/orientation at the reference.
 
 - The viewer needs a CUDA GPU. It runs as its own process, with OpenGL
-  rendering, and stays open when Slicer closes. Its window can take about half a
-  minute to appear.
+  rendering, and stays open when Slicer closes. It opens in a few seconds.
+- Setup prepares the viewer by compiling its GPU kernels. Opening the module
+  prepares it in the background for a few seconds: it reads the viewer's files
+  and compiles missing GPU kernels. This preparation shows no window and ends by
+  itself.
 - When the file is written again, by **Convert and view** or **AutoRun**, the
   open viewer shows the new content and keeps its time and camera.
 - If the viewer cannot start, a dialog says so and the module's log shows its

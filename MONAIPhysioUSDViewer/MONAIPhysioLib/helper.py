@@ -334,6 +334,8 @@ class MONAIPhysioHelper:
          "When checked, a new AutoRun stops the running export; otherwise it "
          "waits for the running export to finish.", False),
     )
+    # Whether the setup of any of the modules is running.
+    setup_running = False
 
     def __init__(self) -> None:
         self.logic = MONAIPhysioLogic()
@@ -348,7 +350,7 @@ class MONAIPhysioHelper:
         self.resolution = 2.0
         # Whether setup also installs the aortic flow's packages.
         self.flow_setup = False
-        # Whether setup also installs the USD viewer's packages.
+        # Whether setup also installs the USD viewer's packages and prepares it.
         self.view_setup = False
         self.done_message = "Done. Open or reference the USD asset in Omniverse."
         self._partial = ""  # incomplete last line of worker output
@@ -514,10 +516,11 @@ class MONAIPhysioHelper:
 
     def _setup_dependencies(self) -> None:
         """Use Slicer's package manager on explicit request, never at startup."""
-        if self.process is not None:
+        if self.process is not None or MONAIPhysioHelper.setup_running:
             return
         build = self.torch_build.itemData(self.torch_build.currentIndex) or None
         changing = bool(build) and build != installed_torch()
+        MONAIPhysioHelper.setup_running = True
         try:
             if ensure_native_dependencies(
                 build, self.log.appendPlainText, flow=self.flow_setup,
@@ -538,6 +541,8 @@ class MONAIPhysioHelper:
                 f"MONAI-Physio setup did not complete: {exc}\n"
                 "See the installation guide."
             )
+        finally:
+            MONAIPhysioHelper.setup_running = False
 
     def run(self, output: Path, quiet: bool = False) -> None:
         """Capture the chosen objects and convert them in the worker process.
