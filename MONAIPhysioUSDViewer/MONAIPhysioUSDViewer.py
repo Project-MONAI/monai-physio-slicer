@@ -7,7 +7,7 @@ from __future__ import annotations
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import IO, Any, Optional
 
 import qt
 import slicer
@@ -16,6 +16,8 @@ from MONAIPhysioLib.helper import MONAIPhysioHelper, MONAIPhysioLogic
 from MONAIPhysioLib.snapshot import capture_model, capture_segment, capture_volume
 from MONAIPhysioLib.runtime import (
     RELEASE_URL,
+    preparation_problem,
+    start_preparation,
     start_viewer,
     view_dependency_problem,
 )
@@ -82,8 +84,13 @@ class MONAIPhysioUSDViewer(ScriptedLoadableModule):
             "(data.pyg.org or this extension's GitHub 'Data' release), "
             "MONAI-Physio with its dependencies, and the viewer's packages "
             "Newton, pyglet and imgui-bundle (PyPI) into Slicer's Python: "
-            "several GB, so the first setup takes a while. 'Download sample "
-            "models' fetches an 80 MB scene. Nothing else is downloaded or sent."
+            "several GB, so the first setup takes a while. It ends by preparing "
+            "the viewer (compiling its GPU kernels), which then opens in a few "
+            "seconds. 'Download sample models' fetches an 80 MB scene. Nothing "
+            "else is downloaded or sent.\n\n"
+            "Opening this module prepares the viewer in the background for a few "
+            "seconds (reads its files and compiles missing GPU kernels). This "
+            "preparation shows no window and ends by itself."
         )
         parent.acknowledgementText = "Built on MONAI-Physio, 3D Slicer and OpenUSD."
         slicer.app.connect("startupCompleted()", register_sample_data)
@@ -115,6 +122,13 @@ class MONAIPhysioUSDViewerWidget(ScriptedLoadableModuleWidget):
         self.viewer_timer = qt.QTimer()
         self.viewer_timer.setInterval(1000)
         self.viewer_timer.timeout.connect(self._check_viewers)
+        # The background preparation of the viewer, started once: the running
+        # process and its messages.
+        self.warmed_up = False
+        self.warm_up: Optional[tuple[subprocess.Popen[bytes], IO[bytes]]] = None
+        self.warm_up_timer = qt.QTimer()
+        self.warm_up_timer.setSingleShot(True)
+        self.warm_up_timer.timeout.connect(self._start_warm_up)
         self.observations: list[tuple[Any, int]] = []
         self.timer = qt.QTimer()
         self.timer.setSingleShot(True)
@@ -208,6 +222,51 @@ class MONAIPhysioUSDViewerWidget(ScriptedLoadableModuleWidget):
             lambda on: self._rebind()
         )
 
+    def enter(self) -> None:
+        """Warm the viewer up when the user opens the module.
+
+        Slicer enters its home module at startup, before it shows the main
+        window; nothing is started then. The timer lets the module appear first,
+        and a "View USD" button that switched here open its file.
+        """
+        window = slicer.util.mainWindow()
+        if window is not None and window.visible:
+            self.warm_up_timer.start(0)
+
+    def _start_warm_up(self) -> None:
+        """Prepare the viewer in the background, once and only if it is of use.
+
+        The process ends by itself, also when Slicer closes before.
+        """
+        if (
+            self.warmed_up
+            or self.viewers
+            or MONAIPhysioHelper.setup_running
+            or slicer.app.testingEnabled()
+        ):
+            return
+        try:
+            if view_dependency_problem():
+                return
+            self.warmed_up = True
+            output = tempfile.TemporaryFile()
+            self.warm_up = (start_preparation(output), output)
+        except Exception as exc:
+            self.helper.log.appendPlainText(f"The viewer was not prepared: {exc}")
+            return
+        self.viewer_timer.start()
+
+    def _check_warm_up(self) -> None:
+        """Log why the warm-up failed; the viewer can be opened all the same."""
+        if self.warm_up is None or self.warm_up[0].poll() is None:
+            return
+        process, output = self.warm_up
+        self.warm_up = None
+        with output:
+            problem = preparation_problem(process, output)
+        if problem:
+            self.helper.log.appendPlainText(f"The viewer was not prepared: {problem}")
+
     def _build_file_section(self) -> None:
         """The USD file to view as it is."""
         form = self.helper.section(self.layout, "USD file")
@@ -223,8 +282,8 @@ class MONAIPhysioUSDViewerWidget(ScriptedLoadableModuleWidget):
         form.addRow("USD file", row)
         self.view_button = qt.QPushButton("View USD file")
         self.view_button.toolTip = (
-            "Open this file in MONAI-Physio's viewer. The viewer shows the file "
-            "again when it is rewritten."
+            "Open this file in MONAI-Physio's viewer, which takes a few seconds. "
+            "The viewer shows the file again when it is rewritten."
         )
         self.view_button.clicked.connect(self._view_chosen_file)
         form.addRow(self.view_button)
@@ -262,16 +321,17 @@ class MONAIPhysioUSDViewerWidget(ScriptedLoadableModuleWidget):
             slicer.util.errorDisplay(f"The viewer could not be started: {exc}")
             return
         self.helper.log.appendPlainText(
-            f"Opening {usd} in the viewer; its window can take half a minute."
+            f"Opening {usd} in the viewer; its window appears in a few seconds."
         )
         self.viewers.append((process, log, usd))
         self.viewer_timer.start()
 
     def _check_viewers(self) -> None:
         """Forget the viewers that were closed, and report those that failed."""
+        self._check_warm_up()
         ended = [viewer for viewer in self.viewers if viewer[0].poll() is not None]
         self.viewers = [viewer for viewer in self.viewers if viewer not in ended]
-        if not self.viewers:
+        if not self.viewers and self.warm_up is None:
             self.viewer_timer.stop()
         for process, log, usd in ended:
             message = log.read_text(encoding="utf-8", errors="replace").strip()
@@ -487,6 +547,7 @@ class MONAIPhysioUSDViewerWidget(ScriptedLoadableModuleWidget):
     def cleanup(self) -> None:
         self.timer.stop()
         self._unobserve()
+        self.warm_up_timer.stop()  # A running warm-up ends by itself.
         self.viewer_timer.stop()  # The viewers themselves stay open.
         self.helper.cleanup()
         self.temporary.cleanup()

@@ -7,6 +7,7 @@ import importlib.metadata
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import IO, Any, Callable, Optional
 
@@ -466,18 +467,18 @@ def view_dependency_problem() -> Optional[str]:
     )
 
 
-def start_viewer(usd: Path, output: IO[bytes]) -> subprocess.Popen[bytes]:
-    """Open a USD file in MONAI-Physio's viewer, a process of its own.
+def _start_view_command(
+    arguments: list[str], output: IO[bytes]
+) -> subprocess.Popen[bytes]:
+    """Start MONAI-Physio's viewer command as a process of its own.
 
-    The viewer is not tied to Slicer: it stays open when Slicer closes. Its
+    The process is not tied to Slicer: it goes on when Slicer closes. Its
     messages go to output, a file rather than a pipe for that reason.
     """
     import slicer
 
     return subprocess.Popen(
-        [str(python_slicer()), "-u", "-m", "monai_physio.cli.view",
-         str(usd.resolve()),
-         "--play"],
+        [str(python_slicer()), "-u", "-m", "monai_physio.cli.view", *arguments],
         stdin=subprocess.DEVNULL,
         stdout=output,
         stderr=subprocess.STDOUT,
@@ -487,6 +488,63 @@ def start_viewer(usd: Path, output: IO[bytes]) -> subprocess.Popen[bytes]:
         # Slicer has no console, so Windows would open one for the viewer.
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
+
+
+def start_viewer(usd: Path, output: IO[bytes]) -> subprocess.Popen[bytes]:
+    """Open a USD file in MONAI-Physio's viewer, which stays open when Slicer
+    closes."""
+    return _start_view_command([str(usd.resolve()), "--play"], output)
+
+
+def start_preparation(output: IO[bytes]) -> subprocess.Popen[bytes]:
+    """Prepare the viewer for a quick start, without a window.
+
+    The process compiles the GPU kernels that are not compiled yet, reads the
+    viewer's files, so that Windows has them in memory, and ends.
+    """
+    return _start_view_command(["--prepare"], output)
+
+
+def preparation_problem(
+    process: subprocess.Popen[bytes], output: IO[bytes]
+) -> Optional[str]:
+    """Why an ended start_preparation() process failed, or None."""
+    if process.returncode == 0:
+        return None
+    output.seek(0)
+    message = output.read().decode("utf-8", "replace").strip()
+    return message or f"exit code {process.returncode}"
+
+
+def prepare_viewer(log: Callable[[str], Any] = print) -> None:
+    """Prepare the viewer and wait for it; a failure is only logged.
+
+    The command has a time limit of its own, so the wait ends.
+    """
+    import qt
+    import slicer
+
+    log(
+        "Preparing the USD viewer. This can take a minute; Slicer waits until it "
+        "is done."
+    )
+    try:
+        with tempfile.TemporaryFile() as output, slicer.util.WaitCursor():
+            process = start_preparation(output)
+            while process.poll() is None:
+                # Keep the windows drawn, but start nothing else meanwhile.
+                slicer.app.processEvents(qt.QEventLoop.ExcludeUserInputEvents)
+                time.sleep(0.05)
+            problem = preparation_problem(process, output)
+    except Exception as exc:
+        problem = str(exc)
+    if problem:
+        log(
+            "The USD viewer could not be prepared, so its first start may take "
+            f"longer: {problem}"
+        )
+    else:
+        log("The USD viewer is prepared.")
 
 
 def ensure_native_dependencies(
@@ -501,7 +559,8 @@ def ensure_native_dependencies(
     first (see install_torch); MONAI-Physio is then constrained to it.
     flow also installs the aortic flow's packages (see flow_requirements) under
     the same constraints; it needs a CUDA 12 or 13 PyTorch, which is checked
-    before anything is installed. view also installs the USD viewer's packages.
+    before anything is installed. view also installs the USD viewer's packages
+    and prepares the viewer (see prepare_viewer), whose failure is only logged.
     Returns False when the user declines.
     No setup runs at import or module discovery. Tests never install packages.
     Dependency conflicts remain errors; protected constraints are not relaxed.
@@ -547,7 +606,8 @@ def ensure_native_dependencies(
                 "bundles OpenCASCADE) and NVIDIA cuDSS. " if flow else ""
             )
             + (
-                "The USD viewer adds Newton, pyglet and imgui-bundle. "
+                "The USD viewer adds Newton, pyglet and imgui-bundle, and its "
+                "GPU kernels are compiled afterwards. "
                 if view else ""
             )
             + "Existing numerical package versions will be constrained.",
@@ -561,4 +621,6 @@ def ensure_native_dependencies(
         if packages:
             log(f"Installing {', '.join(packages)}...")
             slicer.util.pip_install(["-c", str(path), *packages])
+    if view:
+        prepare_viewer(log)
     return True

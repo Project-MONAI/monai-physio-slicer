@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Test interpreter selection and package protection without changing Python."""
 
+import contextlib
 import importlib.util
 import os
 import sys
@@ -251,15 +252,21 @@ class ViewerTests(unittest.TestCase):
         self.installed: list = []
         util = types.SimpleNamespace(
             pip_install=self.installed.append,
-            confirmYesNoDisplay=lambda text, **kwargs: True,
+            confirmYesNoDisplay=lambda text, **kwargs: self.answer,
             startupEnvironment=lambda: dict(os.environ, FROM_SLICER="yes"),
+            WaitCursor=contextlib.nullcontext,
         )
+        self.answer = True
         app = types.SimpleNamespace(
-            testingEnabled=lambda: False, temporaryPath=tempfile.gettempdir()
+            testingEnabled=lambda: False, temporaryPath=tempfile.gettempdir(),
+            processEvents=lambda flags: None,
         )
         slicer = types.SimpleNamespace(app=app, util=util)
+        qt = types.SimpleNamespace(
+            QEventLoop=types.SimpleNamespace(ExcludeUserInputEvents=1)
+        )
         for patcher in (
-            patch.dict(sys.modules, {"slicer": slicer}),
+            patch.dict(sys.modules, {"slicer": slicer, "qt": qt}),
             patch.object(runtime.importlib.metadata, "version", version),
             patch.object(
                 runtime.importlib.metadata, "requires", lambda name: self.REQUIRES
@@ -278,7 +285,9 @@ class ViewerTests(unittest.TestCase):
 
     def test_setup_adds_the_viewer_packages(self) -> None:
         self.versions["torch-scatter"] = "2.1.2"
-        with patch.object(runtime, "install_monai_physio"):
+        with patch.object(runtime, "install_monai_physio"), patch.object(
+            runtime, "prepare_viewer"
+        ):
             self.assertTrue(runtime.ensure_native_dependencies(log=lambda m: None))
             self.assertEqual(self.installed, [])
             self.assertTrue(
@@ -289,6 +298,55 @@ class ViewerTests(unittest.TestCase):
             (arguments[0], arguments[2:]),
             ("-c", ["newton<1.10,>=1.9.0", "imgui-bundle>=1.93.0"]),
         )
+
+    def set_up_viewer(self, code: str, **options: bool) -> tuple[bool, list, list]:
+        """Run setup with a Python program in place of the viewer's command.
+
+        Returns setup's answer, its log, and the commands that were started with
+        the number of pip runs before each."""
+        self.versions["torch-scatter"] = "2.1.2"
+        popen = runtime.subprocess.Popen
+        started: list = []
+        messages: list = []
+
+        def start(command: list, **kwargs):
+            started.append((command[1:], len(self.installed)))
+            return popen([sys.executable, "-c", code], **kwargs)
+
+        with patch.object(runtime, "install_monai_physio"), patch.object(
+            runtime, "python_slicer", lambda: Path(sys.executable)
+        ), patch.object(runtime.subprocess, "Popen", start):
+            done = runtime.ensure_native_dependencies(log=messages.append, **options)
+        return done, messages, started
+
+    def test_setup_prepares_the_viewer_after_installing(self) -> None:
+        done, messages, started = self.set_up_viewer("print('Compiled')", view=True)
+        self.assertTrue(done)
+        self.assertEqual(
+            started, [(["-u", "-m", "monai_physio.cli.view", "--prepare"], 1)]
+        )
+        self.assertEqual(messages[-1], "The USD viewer is prepared.")
+
+    def test_setup_survives_a_failed_preparation(self) -> None:
+        done, messages, started = self.set_up_viewer(
+            "import sys; print('Error: no CUDA GPU'); sys.exit(1)", view=True
+        )
+        self.assertTrue(done)
+        self.assertEqual(len(started), 1)
+        self.assertRegex(messages[-1], "could not be prepared.*Error: no CUDA GPU")
+        with patch.object(
+            runtime, "start_preparation", side_effect=FileNotFoundError("no Python")
+        ):
+            done, messages, _ = self.set_up_viewer("", view=True)
+        self.assertTrue(done)
+        self.assertRegex(messages[-1], "could not be prepared.*no Python")
+
+    def test_nothing_is_prepared_without_the_viewer_or_consent(self) -> None:
+        done, _, started = self.set_up_viewer("")
+        self.assertEqual((done, started), (True, []))
+        self.answer = False
+        done, _, started = self.set_up_viewer("", view=True)
+        self.assertEqual((done, started, self.installed), (False, [], []))
 
     def test_another_monai_physio_is_refused(self) -> None:
         self.versions["monai-physio"] = "2026.12.0"
@@ -308,7 +366,9 @@ class ViewerTests(unittest.TestCase):
             self.assertTrue(log.read_text(encoding="utf-8").strip())
         (command,), options = popen.call_args
         self.assertEqual(
-            command[1:4], ["-u", "-m", "monai_physio.cli.view"]
+            command[1:],
+            ["-u", "-m", "monai_physio.cli.view",
+             str((Path(directory) / "none.usd").resolve()), "--play"],
         )
         self.assertEqual(options["env"]["FROM_SLICER"], "yes")
         self.assertEqual(options["cwd"], tempfile.gettempdir())
