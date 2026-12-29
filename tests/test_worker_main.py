@@ -9,7 +9,7 @@ import sys
 import unittest
 from pathlib import Path
 
-LIBRARY = Path(__file__).resolve().parents[1] / "MONAIPhysioExportUSD/MONAIPhysioLib"
+LIBRARY = Path(__file__).resolve().parents[1] / "MONAIPhysioUSDViewer/MONAIPhysioLib"
 
 
 def run_worker(body: str) -> subprocess.CompletedProcess[str]:

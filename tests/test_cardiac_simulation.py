@@ -11,7 +11,7 @@ from unittest.mock import patch
 import motion_network_stub as stub
 
 ROOT = Path(__file__).resolve().parents[1]
-LIB = ROOT / "MONAIPhysioExportUSD/MONAIPhysioLib"
+LIB = ROOT / "MONAIPhysioUSDViewer/MONAIPhysioLib"
 # The worker imports its shared helpers from the respiratory worker beside it.
 sys.path.insert(0, str(LIB))
 spec = importlib.util.spec_from_file_location(

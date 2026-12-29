@@ -22,9 +22,9 @@ from slicer.ScriptedLoadableModule import (
     ScriptedLoadableModuleWidget,
 )
 
-# The shared MONAIPhysioLib ships with MONAIPhysioExportUSD. Installed modules
+# The shared MONAIPhysioLib ships with MONAIPhysioUSDViewer. Installed modules
 # share one directory; from a source checkout add the sibling module directory.
-_SIBLING = Path(__file__).resolve().parent.parent / "MONAIPhysioExportUSD"
+_SIBLING = Path(__file__).resolve().parent.parent / "MONAIPhysioUSDViewer"
 if _SIBLING.is_dir() and str(_SIBLING) not in sys.path:
     sys.path.append(str(_SIBLING))
 
@@ -529,7 +529,7 @@ class MONAIPhysioAortaFlowLogic(ScriptedLoadableModuleLogic):
     @staticmethod
     def worker_path() -> Path:
         worker = (
-            Path(__file__).resolve().parent.parent / "MONAIPhysioExportUSD"
+            Path(__file__).resolve().parent.parent / "MONAIPhysioUSDViewer"
             / "MONAIPhysioLib" / WORKER
         )
         if not worker.is_file():
@@ -1153,7 +1153,7 @@ class MONAIPhysioAortaFlowWidget(ScriptedLoadableModuleWidget):
         self.heart_color = HEART_COLOR
         self.inlet: Optional[dict[str, Any]] = None
         self.helper.flow_setup = True
-        self.helper.build_header(self.layout, with_models=False)
+        self.helper.build_header(self.layout)
         self.helper.setup_button.toolTip = (
             "Install into Slicer's Python, after asking: MONAI-Physio with the "
             "PyTorch build chosen above, and the packages the flow simulation "
@@ -1287,7 +1287,7 @@ class MONAIPhysioAortaFlowWidget(ScriptedLoadableModuleWidget):
         row.addWidget(self.output)
         row.addWidget(browse)
         form.addRow("Output folder", row)
-        self.helper.build_viewer_row(form, lambda: self.usd)
+        self.helper.build_view_button(form, lambda: self.usd)
         self.reuse = qt.QCheckBox("Reuse completed steps stored in output folder")
         self.reuse.checked = self._setting("reuse", "true") == "true"
         self.reuse.toolTip = (

@@ -8,7 +8,7 @@ paths and a phase selected through environment variables:
     set MONAI_PHYSIO_VALIDATION_PHASE=setup   (then test, cpu, aorta)
     set MONAI_PHYSIO_VALIDATION_OUTPUT=C:\\path\\to\\results
     Slicer.exe --no-splash --disable-settings ^
-        --additional-module-paths <repo>\\MONAIPhysioExportUSD ^
+        --additional-module-paths <repo>\\MONAIPhysioUSDViewer ^
         <repo>\\MONAIPhysioSimulation <repo>\\MONAIPhysioAortaFlow ^
         --python-script <repo>\\tools\\slicer_validation.py
 
@@ -61,7 +61,7 @@ TORCH_BUILD = os.environ.get("MONAI_PHYSIO_VALIDATION_TORCH", "2.14.1+cu132")
 FLOW_MODEL = os.environ.get("MONAI_PHYSIO_VALIDATION_FLOW_MODEL", "1d")
 WORKER_TIMEOUT_S = 3 * 60 * 60
 
-MODULES = ("MONAIPhysioExportUSD", "MONAIPhysioSimulation", "MONAIPhysioAortaFlow")
+MODULES = ("MONAIPhysioUSDViewer", "MONAIPhysioSimulation", "MONAIPhysioAortaFlow")
 CATEGORY = "Simulation"
 
 
@@ -254,7 +254,7 @@ def phase_setup(validation: Validation) -> None:
     validation.info["before"] = environment_info()
 
     def setup() -> str:
-        widget = module_widget("MONAIPhysioExportUSD")
+        widget = module_widget("MONAIPhysioUSDViewer")
         helper = widget.helper
         index = helper.torch_build.findData(TORCH_BUILD)
         if index < 0:
@@ -336,7 +336,7 @@ def export_usd(
     validation: Validation, mesh_type: str, single: Optional[str] = None,
     resolution: float = 4.0,
 ) -> tuple[bool, Path, Any]:
-    widget = module_widget("MONAIPhysioExportUSD")
+    widget = module_widget("MONAIPhysioUSDViewer")
     if not widget.helper.logic.visible_models():
         widget._download_sample()
     widget.mesh_type.currentIndex = widget.mesh_type.findData(mesh_type)
@@ -347,6 +347,7 @@ def export_usd(
     target = validation.output / f"export-{mesh_type}.usdc"
     target.unlink(missing_ok=True)
     widget.output.text = str(target)
+    widget.view_converted.checked = False
     success = run_helper(widget.helper, widget._apply)
     (validation.output / f"export-{mesh_type}-log.txt").write_text(
         widget.helper.log.toPlainText(), encoding="utf-8"
@@ -378,7 +379,7 @@ def phase_test(validation: Validation) -> None:
     validation.check(
         "screenshot: USD export",
         lambda: screenshot(
-            validation, "export-usd",
+            validation, "usd-viewer",
             slicer.vtkMRMLLayoutNode.SlicerLayoutOneUp3DView,
         ),
     )

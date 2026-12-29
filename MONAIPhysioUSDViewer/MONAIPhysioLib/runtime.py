@@ -452,37 +452,18 @@ def missing_view_requirements() -> list[str]:
     return missing
 
 
-def ensure_view_dependencies(log: Callable[[str], Any] = print) -> bool:
-    """Install the USD viewer's packages into Slicer's Python, on user action.
-
-    Asks first, and keeps PyTorch, NumPy and VTK as MONAI-Physio's setup does.
-    Returns whether the viewer can start: False when the user declined.
-    """
-    import slicer
-
+def view_dependency_problem() -> Optional[str]:
+    """Why the USD viewer cannot start with the installed packages, or None."""
     problem = monai_physio_problem()
     if problem:
-        raise RuntimeError(problem)
-    packages = missing_view_requirements()
-    if not packages:
-        return True
-    if slicer.app.testingEnabled():
-        return False
-    constraints = bundled_constraints()
-    with tempfile.TemporaryDirectory(prefix="slicer-physio-view-setup-") as work:
-        path = Path(work) / "constraints.txt"
-        path.write_text("\n".join(constraints) + "\n", encoding="utf-8")
-        if not slicer.util.confirmYesNoDisplay(
-            "The MONAI-Physio viewer needs more packages in Slicer's Python: "
-            + ", ".join(packages)
-            + ". Install them now? Existing numerical package versions will be "
-            "constrained.",
-            windowTitle="MONAI-Physio viewer setup",
-        ):
-            return False
-        log(f"Installing {', '.join(packages)}...")
-        slicer.util.pip_install(["-c", str(path), *packages])
-    return True
+        return problem
+    missing = missing_view_requirements()
+    if not missing:
+        return None
+    return (
+        f"The USD viewer needs {', '.join(missing)}. Click 'Set up MONAI-Physio "
+        "USD Viewer' at the top of the module to install them."
+    )
 
 
 def start_viewer(usd: Path, output: IO[bytes]) -> subprocess.Popen[bytes]:
@@ -512,6 +493,7 @@ def ensure_native_dependencies(
     torch_build: Optional[str] = None,
     log: Callable[[str], Any] = print,
     flow: bool = False,
+    view: bool = False,
 ) -> bool:
     """Offer Slicer's standard dependency installation only on user action.
 
@@ -519,7 +501,8 @@ def ensure_native_dependencies(
     first (see install_torch); MONAI-Physio is then constrained to it.
     flow also installs the aortic flow's packages (see flow_requirements) under
     the same constraints; it needs a CUDA 12 or 13 PyTorch, which is checked
-    before anything is installed. Returns False when the user declines.
+    before anything is installed. view also installs the USD viewer's packages.
+    Returns False when the user declines.
     No setup runs at import or module discovery. Tests never install packages.
     Dependency conflicts remain errors; protected constraints are not relaxed.
     """
@@ -563,13 +546,19 @@ def ensure_native_dependencies(
                 "The flow simulation adds scikit-image, netgen-mesher (LGPL-2.1, "
                 "bundles OpenCASCADE) and NVIDIA cuDSS. " if flow else ""
             )
+            + (
+                "The USD viewer adds Newton, pyglet and imgui-bundle. "
+                if view else ""
+            )
             + "Existing numerical package versions will be constrained.",
             windowTitle="MONAI Physio setup",
         ):
             return False
         install_monai_physio(path, slicer.util.pip_install)
-        if flow:
-            packages = flow_requirements(installed_torch())
+        packages = flow_requirements(installed_torch()) if flow else []
+        if view:
+            packages += extra_requirements("monai-physio", VIEW_EXTRAS)
+        if packages:
             log(f"Installing {', '.join(packages)}...")
             slicer.util.pip_install(["-c", str(path), *packages])
     return True

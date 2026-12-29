@@ -18,7 +18,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-LIB = ROOT / "MONAIPhysioExportUSD/MONAIPhysioLib"
+LIB = ROOT / "MONAIPhysioUSDViewer/MONAIPhysioLib"
 # The worker imports its sibling workers by module name.
 sys.path.insert(0, str(LIB))
 import combined_simulation_worker as worker  # noqa: E402

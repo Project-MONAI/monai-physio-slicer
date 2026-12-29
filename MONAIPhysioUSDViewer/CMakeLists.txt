@@ -1,5 +1,5 @@
 # Modified from Slicer's Scripted module template; see LICENSES/Slicer.txt.
-set(MODULE_NAME MONAIPhysioExportUSD)
+set(MODULE_NAME MONAIPhysioUSDViewer)
 
 # MONAIPhysioLib holds the helper class and worker used by this module.
 set(MODULE_PYTHON_SCRIPTS

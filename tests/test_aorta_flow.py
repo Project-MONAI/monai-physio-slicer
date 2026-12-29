@@ -15,7 +15,7 @@ from unittest.mock import patch
 import motion_network_stub as stub
 
 ROOT = Path(__file__).resolve().parents[1]
-LIB = ROOT / "MONAIPhysioExportUSD/MONAIPhysioLib"
+LIB = ROOT / "MONAIPhysioUSDViewer/MONAIPhysioLib"
 sys.path.insert(0, str(LIB))
 sys.path.insert(0, str(LIB.parent))
 spec = importlib.util.spec_from_file_location("aorta_flow_worker", LIB / "aorta_flow_worker.py")

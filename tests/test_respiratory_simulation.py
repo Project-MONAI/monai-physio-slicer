@@ -12,7 +12,7 @@ import motion_network_stub as stub
 
 HAS_RUNTIME = stub.HAS_RUNTIME
 ROOT = Path(__file__).resolve().parents[1]
-path = ROOT / "MONAIPhysioExportUSD/MONAIPhysioLib/respiratory_simulation_worker.py"
+path = ROOT / "MONAIPhysioUSDViewer/MONAIPhysioLib/respiratory_simulation_worker.py"
 spec = importlib.util.spec_from_file_location("respiratory_simulation_worker", path)
 assert spec is not None and spec.loader is not None
 worker = importlib.util.module_from_spec(spec)

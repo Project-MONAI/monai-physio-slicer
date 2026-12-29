@@ -96,17 +96,153 @@ def capture_model(model: Any, directory: Path) -> Path:
             "renderer-dependent; Preview Surface is an approximation."
         ],
     }
+    return _save_surface(poly, metadata, directory, display)
+
+
+def capture_segment(segmentation: Any, segment_id: str, directory: Path) -> Path:
+    """Capture the closed surface of one segment as a snapshot like a model's.
+
+    The surface is computed if the segmentation does not hold it; the
+    segmentation itself is not changed.
+    """
+    import slicer
+
+    segment = segmentation.GetSegmentation().GetSegment(segment_id)
+    display = segmentation.GetDisplayNode()
+    if segment is None or display is None:
+        raise ValueError("The segment or the segmentation's display is missing.")
+    poly = vtk.vtkPolyData()
+    logic = slicer.vtkSlicerSegmentationsModuleLogic
+    if (
+        not logic.GetSegmentClosedSurfaceRepresentation(segmentation, segment_id, poly)
+        or not poly.GetNumberOfPolys()
+    ):
+        raise ValueError("The segment has no surface.")
+    triangles = vtk.vtkTriangleFilter()
+    triangles.SetInputData(poly)
+    triangles.Update()
+    metadata: dict[str, Any] = {
+        "version": 1,
+        "mesh": "model.vtp",
+        "name": segment.GetName() or "Segment",
+        "node_id": segmentation.GetID(),
+        "attributes": {},
+        "display": {
+            "color": list(segment.GetColor()),
+            "opacity": display.GetSegmentOpacity3D(segment_id) * display.GetOpacity3D(),
+            "visible": True,
+            "backface_culling": False,
+            "specular": 0.0,
+            "specular_power": 1.0,
+        },
+    }
+    return _save_surface(triangles.GetOutput(), metadata, directory)
+
+
+def capture_volume(volume: Any, directory: Path) -> Path:
+    """Capture one scalar volume, placed in the world, without changing it.
+
+    A linear parent transform moves the image grid; the voxels are not
+    resampled, so a transform that shears or bends the grid is refused.
+    """
+    import vtkITK
+
+    image = volume.GetImageData()
+    if image is None or not image.GetNumberOfPoints():
+        raise ValueError("The volume has no image.")
+    if image.GetNumberOfScalarComponents() != 1:
+        raise ValueError("Only volumes with one value per voxel are supported.")
+    grid = vtk.vtkMatrix4x4()
+    volume.GetIJKToRASMatrix(grid)
+    parent = volume.GetParentTransformNode()
+    if parent is not None:
+        if not parent.IsTransformToWorldLinear():
+            raise ValueError("Harden the volume's nonlinear transform first.")
+        to_world = vtk.vtkMatrix4x4()
+        parent.GetMatrixTransformToWorld(to_world)
+        vtk.vtkMatrix4x4.Multiply4x4(to_world, grid, grid)
+    axes = [[grid.GetElement(row, column) for row in range(3)] for column in range(3)]
+    for axis in axes:
+        vtk.vtkMath.Normalize(axis)
+    if any(abs(vtk.vtkMath.Dot(axes[i], axes[i - 1])) > 1e-4 for i in range(3)):
+        raise ValueError("The axes of the volume are sheared; resample it first.")
+    directory.mkdir(parents=True, exist_ok=True)
+    grid.Invert()
+    writer = vtkITK.vtkITKImageWriter()
+    writer.SetFileName(str(directory / "volume.mha"))
+    writer.SetInputData(_supported_voxels(image))
+    writer.SetRasToIJKMatrix(grid)
+    writer.SetUseCompression(False)
+    writer.Write()
+    if writer.GetErrorCode():
+        raise OSError("Could not write the volume snapshot.")
+    labelmap = bool(volume.IsA("vtkMRMLLabelMapVolumeNode"))
+    display = volume.GetDisplayNode()
+    window = None
+    if not labelmap and display is not None and display.GetWindow() > 0:
+        window = [display.GetLevel(), display.GetWindow()]
+    path = directory / "snapshot.json"
+    path.write_text(json.dumps({
+        "version": 1, "volume": "volume.mha", "name": volume.GetName() or "Volume",
+        "labelmap": labelmap, "window": window,
+    }), encoding="utf-8")
+    return path
+
+
+def _supported_voxels(image: Any) -> Any:
+    """The image, with voxels cast if ITK's Python cannot read their type.
+
+    Such whole numbers become 16-bit if they fit, else floating point, which
+    is exact up to 2^24.
+    """
+    if image.GetScalarType() in (
+        vtk.VTK_UNSIGNED_CHAR, vtk.VTK_SHORT, vtk.VTK_UNSIGNED_SHORT,
+        vtk.VTK_FLOAT, vtk.VTK_DOUBLE,
+    ):
+        return image
+    low, high = image.GetScalarRange()
+    cast = vtk.vtkImageCast()
+    cast.SetInputData(image)
+    if -32768 <= low and high <= 32767:
+        cast.SetOutputScalarTypeToShort()
+    else:
+        cast.SetOutputScalarTypeToFloat()
+    cast.Update()
+    return cast.GetOutput()
+
+
+def join_frames(snapshots: list[Path], times_s: list[float]) -> Path:
+    """Make the snapshots of one object over time into one, the first."""
+    first = snapshots[0]
+    metadata = json.loads(first.read_text(encoding="utf-8"))
+    metadata["frames"] = [
+        {"time_s": time_s, "snapshot": str(snapshot)}
+        for time_s, snapshot in zip(times_s, snapshots)
+    ]
+    first.write_text(json.dumps(metadata, ensure_ascii=True), encoding="utf-8")
+    return first
+
+
+def _save_surface(
+    poly: Any, metadata: dict[str, Any], directory: Path, display: Any = None
+) -> Path:
+    """Write a triangulated surface and its metadata as a snapshot.
+
+    display is the model's display node, for its shading and scalar colors;
+    without one the surface is smooth and has its solid color.
+    """
+    flat = display is not None and display.GetInterpolation() == 0
     # Explicit normals preserve Slicer's flat/smooth interpolation choice.
     normals = vtk.vtkPolyDataNormals()
     normals.SetInputData(poly)
-    normals.SetSplitting(display.GetInterpolation() == 0)
-    normals.SetFeatureAngle(0 if display.GetInterpolation() == 0 else 180)
+    normals.SetSplitting(flat)
+    normals.SetFeatureAngle(0 if flat else 180)
     normals.ComputePointNormalsOn()
     normals.ConsistencyOff()
     normals.Update()
     # Splitting flat faces changes vertex count; capture scalar colors afterward.
     poly.DeepCopy(normals.GetOutput())
-    if display.GetScalarVisibility():
+    if display is not None and display.GetScalarVisibility():
         _capture_colors(poly, display, metadata)
     directory.mkdir(parents=True, exist_ok=True)
     writer = vtk.vtkXMLPolyDataWriter()
@@ -166,3 +302,7 @@ def _capture_colors(poly: Any, display: Any, metadata: dict[str, Any]) -> None:
     metadata["rgba"] = [[v / 255.0 for v in colors.GetTuple4(i)]
                         for i in range(colors.GetNumberOfTuples())]
     metadata["color_interpolation"] = "vertex" if point_colors else "uniform"
+    if mode == vtk.VTK_COLOR_MODE_MAP_SCALARS and values.GetNumberOfComponents() == 1:
+        # The values shown, for viewers that color by a value themselves.
+        metadata["color_by"] = values.GetName()
+        metadata["color_range"] = list(lookup.GetRange())
