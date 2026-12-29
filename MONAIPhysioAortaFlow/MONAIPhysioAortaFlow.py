@@ -1804,6 +1804,7 @@ class MONAIPhysioAortaFlowWidget(ScriptedLoadableModuleWidget):
             self.helper.log.appendPlainText(
                 f"Simulating {model.upper()} aortic flow for '{volume.GetName()}'"
             )
+            self.usd = None  # "View USD" must not open that of an earlier run.
             # Registration weights are fetched into ./network_weights; run
             # beside the pretrained networks, as MONAI-Physio Simulation does.
             self.helper.start_worker(
@@ -1829,6 +1830,7 @@ class MONAIPhysioAortaFlowWidget(ScriptedLoadableModuleWidget):
             result = json.loads(
                 (self.output_dir / "result.json").read_text(encoding="utf-8")
             )
+            self.usd = Path(result["usd"])
             for node in self.created:
                 if node is not None and slicer.mrmlScene.IsNodePresent(node):
                     slicer.mrmlScene.RemoveNode(node)
@@ -1836,7 +1838,6 @@ class MONAIPhysioAortaFlowWidget(ScriptedLoadableModuleWidget):
                 result, self.heart_color, play=True,
                 image_directions=self._image_directions(),
             )
-            self.usd = Path(result["usd"])
             self.inlet = result["flow"].get("inlet")
             self._update_display_controls()
             # The colors span these results' speeds.

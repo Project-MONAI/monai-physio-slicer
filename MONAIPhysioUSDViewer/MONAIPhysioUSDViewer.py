@@ -411,10 +411,20 @@ class MONAIPhysioUSDViewerWidget(ScriptedLoadableModuleWidget):
                     segmentation = node.GetSegmentation()
                     watched += [
                         (segmentation, segmentation.SourceRepresentationModified),
+                        (segmentation, segmentation.SegmentAdded),
+                        (segmentation, segmentation.SegmentRemoved),
                         (segmentation, segmentation.SegmentModified),
                     ]
                 if node.GetDisplayNode() is not None:
                     watched.append((node.GetDisplayNode(), modified))
+        # They choose the volumes that are converted, or change what they contain.
+        for node_class in (
+            "vtkMRMLSliceCompositeNode", "vtkMRMLVolumeRenderingDisplayNode",
+            "vtkMRMLLayoutNode", "vtkMRMLFolderDisplayNode",
+        ):
+            watched += [
+                (node, modified) for node in slicer.util.getNodesByClass(node_class)
+            ]
         for node, event in watched:
             self.observations.append(
                 (node, node.AddObserver(event, self._input_changed))
@@ -453,7 +463,13 @@ class MONAIPhysioUSDViewerWidget(ScriptedLoadableModuleWidget):
             if self.helper.auto_run_option("cancels"):
                 self.helper.cancel()
         elif self.helper.auto_run_button.checked:
-            self._convert(quiet=True)
+            if any(
+                browser.GetPlaybackActive()
+                for browser in slicer.util.getNodesByClass("vtkMRMLSequenceBrowserNode")
+            ):
+                self._schedule()  # Look again: converting would disturb the playback.
+            else:
+                self._convert(quiet=True)
 
     def _run_finished(self, success: bool) -> None:
         view, self.view_result = self.view_result, False
@@ -481,7 +497,220 @@ class MONAIPhysioUSDViewerTest(ScriptedLoadableModuleTest):
 
     def runTest(self) -> None:
         self.test_model_capture()
+        self.test_segment_capture()
         self.test_scene_capture()
+        self.test_sequences_are_kept()
+
+    def test_segment_capture(self) -> None:
+        """Capture a segment that a transform mirrors, as Slicer displays it."""
+        import json
+
+        import numpy as np
+
+        scene = slicer.mrmlScene
+        segmentation = scene.AddNewNodeByClass("vtkMRMLSegmentationNode")
+        mirror = scene.AddNewNodeByClass("vtkMRMLLinearTransformNode")
+        try:
+            segmentation.CreateDefaultDisplayNodes()
+            source = vtk.vtkSphereSource()
+            source.SetCenter(30, 0, 0)
+            source.Update()
+            segment_id = segmentation.AddSegmentFromClosedSurfaceRepresentation(
+                source.GetOutput(), "Ball", (0.0, 1.0, 0.0)
+            )
+            display = segmentation.GetDisplayNode()
+            display.SetSegmentOverrideColor(segment_id, 1.0, 0.0, 0.0)
+            display.SetOpacity(0.5)
+            matrix = vtk.vtkMatrix4x4()
+            matrix.SetElement(0, 0, -1)
+            mirror.SetMatrixTransformToParent(matrix)
+            segmentation.SetAndObserveTransformNodeID(mirror.GetID())
+            # A folder's opacity counts, and its color once it applies it.
+            hierarchy = scene.GetSubjectHierarchyNode()
+            folder = hierarchy.CreateFolderItem(hierarchy.GetSceneItemID(), "Folder")
+            hierarchy.SetItemParent(hierarchy.GetItemByDataNode(segmentation), folder)
+            look = scene.AddNewNodeByClass("vtkMRMLFolderDisplayNode")
+            hierarchy.SetItemDataNode(folder, look)
+            look.SetOpacity(0.5)
+            look.SetColor(0.0, 0.0, 1.0)
+            look.SetApplyDisplayPropertiesOnBranch(True)
+            with tempfile.TemporaryDirectory() as temporary:
+                snapshot = capture_segment(segmentation, segment_id, Path(temporary))
+                shown = json.loads(snapshot.read_text(encoding="utf-8"))["display"]
+            folders = slicer.vtkMRMLFolderDisplayNode
+            self.assertEqual(shown["color"], [0.0, 0.0, 1.0])
+            self.assertAlmostEqual(
+                shown["opacity"], 0.5 * folders.GetHierarchyOpacity(segmentation)
+            )
+            hierarchy.SetItemParent(
+                hierarchy.GetItemByDataNode(segmentation), hierarchy.GetSceneItemID()
+            )
+            hierarchy.RemoveItem(folder)
+            with tempfile.TemporaryDirectory() as temporary:
+                snapshot = capture_segment(segmentation, segment_id, Path(temporary))
+                shown = json.loads(snapshot.read_text(encoding="utf-8"))["display"]
+                reader = vtk.vtkXMLPolyDataReader()
+                reader.SetFileName(str(snapshot.parent / "model.vtp"))
+                reader.Update()
+            self.assertEqual(shown["color"], [1.0, 0.0, 0.0])
+            self.assertAlmostEqual(shown["opacity"], 0.5)
+            surface = reader.GetOutput()
+            center = np.array(surface.GetCenter())
+            np.testing.assert_allclose(center, (-30, 0, 0), atol=0.05)
+            for index in range(surface.GetNumberOfCells()):
+                points = surface.GetCell(index).GetPoints()
+                a, b, c = (np.array(points.GetPoint(i)) for i in range(3))
+                self.assertGreater(np.dot(np.cross(b - a, c - a), a - center), 0)
+        finally:
+            display = segmentation.GetDisplayNode()
+            scene.RemoveNode(segmentation)
+            if display:
+                scene.RemoveNode(display)
+            scene.RemoveNode(mirror)
+
+    def test_sequences_are_kept(self) -> None:
+        """Capture all frames without changing the items of a sequence, and
+        refuse what cannot be stepped through."""
+        import json
+
+        scene = slicer.mrmlScene
+        before = {scene.GetNthNode(i).GetID() for i in range(scene.GetNumberOfNodes())}
+        try:
+            step = slicer.vtkMRMLLinearTransformNode()
+            sequences = []
+            for name, items in (("Full", "0123"), ("Sparse", "02"), ("Other", "01")):
+                sequence = scene.AddNewNodeByClass("vtkMRMLSequenceNode", name)
+                for item in items:
+                    sequence.SetDataNodeAtValue(step, item)
+                sequences.append(sequence)
+            full, sparse, other = sequences
+            browser = scene.AddNewNodeByClass("vtkMRMLSequenceBrowserNode", "Browser")
+            browser.SetAndObserveMasterSequenceNodeID(full.GetID())
+            browser.AddSynchronizedSequenceNodeID(sparse.GetID())
+            browser.SetSaveChanges(sparse, True)
+            source = vtk.vtkSphereSource()
+            source.Update()
+            segments = scene.AddNewNodeByClass("vtkMRMLSequenceNode", "Segments")
+            for item in "0123":
+                segmentation = slicer.vtkMRMLSegmentationNode()
+                segmentation.AddSegmentFromClosedSurfaceRepresentation(
+                    source.GetOutput(), f"Segment {item}", (1.0, 0.0, 0.0)
+                )
+                segments.SetDataNodeAtValue(segmentation, item)
+            browser.AddSynchronizedSequenceNodeID(segments.GetID())
+            browser.SetSaveChanges(segments, True)
+
+            def stored() -> list[str]:
+                return [
+                    segmentation.GetNthSegment(0).GetName()
+                    if segmentation.GetNumberOfSegments() == 1 else "none"
+                    for segmentation in (
+                        segments.GetNthDataNode(i).GetSegmentation() for i in range(4)
+                    )
+                ]
+
+            second = scene.AddNewNodeByClass("vtkMRMLSequenceBrowserNode", "Second")
+            second.SetAndObserveMasterSequenceNodeID(other.GetID())
+            model = scene.AddNewNodeByClass("vtkMRMLModelNode", "Moving")
+            model.SetAndObservePolyData(source.GetOutput())
+            model.CreateDefaultDisplayNodes()
+            motion = browser.GetProxyNode(full)
+            model.SetAndObserveTransformNodeID(motion.GetID())
+            count = sparse.GetNumberOfDataNodes()
+            logic = MONAIPhysioLogic()
+
+            def problems() -> list[str]:
+                with tempfile.TemporaryDirectory() as temporary:
+                    return logic.capture_objects(
+                        [("Moving", model, lambda d: capture_model(model, d))],
+                        Path(temporary),
+                    )[1]
+
+            self.assertEqual(problems(), [])
+            self.assertEqual(sparse.GetNumberOfDataNodes(), count)
+            self.assertEqual(stored(), [f"Segment {i}" for i in range(4)])
+
+            # A gap repeats the item before it, and an edit that no sequence saves
+            # is converted and kept.
+            def shift(node: Any, x: float) -> None:
+                matrix = vtk.vtkMatrix4x4()
+                matrix.SetElement(0, 3, x)
+                node.SetMatrixTransformToParent(matrix)
+
+            shift(sparse.GetNthDataNode(1), 20.0)
+            shift(motion, 3.0)
+            motion.SetAndObserveTransformNodeID(browser.GetProxyNode(sparse).GetID())
+            with tempfile.TemporaryDirectory() as temporary:
+                (snapshot,), _ = logic.capture_objects(
+                    [("Moving", model, lambda d: capture_model(model, d))],
+                    Path(temporary),
+                )
+                centers = []
+                for frame in json.loads(snapshot.read_text(encoding="utf-8"))["frames"]:
+                    reader = vtk.vtkXMLPolyDataReader()
+                    reader.SetFileName(str(Path(frame["snapshot"]).parent / "model.vtp"))
+                    reader.Update()
+                    centers.append(round(reader.GetOutput().GetCenter()[0]))
+            self.assertEqual(centers, [3, 0, 20, 20])
+            self.assertEqual(sparse.GetNumberOfDataNodes(), count)
+            matrix = vtk.vtkMatrix4x4()
+            motion.GetMatrixTransformToParent(matrix)
+            self.assertEqual(matrix.GetElement(0, 3), 3.0)
+
+            # The look of segments survives, also when their sequence is not saved.
+            browser.SetSaveChanges(segments, False)
+            balls = scene.AddNewNodeByClass("vtkMRMLSequenceNode", "Balls")
+            for item in "0123":
+                ball = slicer.vtkMRMLSegmentationNode()
+                ball.AddSegmentFromClosedSurfaceRepresentation(
+                    source.GetOutput(), "Ball", (1.0, 0.0, 0.0), "ball"
+                )
+                balls.SetDataNodeAtValue(ball, item)
+            browser.AddSynchronizedSequenceNodeID(balls.GetID())
+            slicer.app.processEvents()
+            proxy = browser.GetProxyNode(balls)
+            proxy.CreateDefaultDisplayNodes()
+            look = proxy.GetDisplayNode()
+            look.SetSegmentOverrideColor("ball", 0.0, 1.0, 0.0)
+            look.SetSegmentOpacity3D("ball", 0.25)
+            with tempfile.TemporaryDirectory() as temporary:
+                (snapshot,), _ = logic.capture_objects(
+                    [("Ball", proxy, lambda d: capture_segment(proxy, "ball", d))],
+                    Path(temporary),
+                )
+                for frame in json.loads(snapshot.read_text(encoding="utf-8"))["frames"]:
+                    shown = json.loads(
+                        Path(frame["snapshot"]).read_text(encoding="utf-8")
+                    )["display"]
+                    self.assertEqual(shown["color"], [0.0, 1.0, 0.0])
+                    self.assertAlmostEqual(shown["opacity"], 0.25)
+            self.assertAlmostEqual(look.GetSegmentOpacity3D("ball"), 0.25)
+            self.assertEqual(list(look.GetSegmentColor("ball")), [0.0, 1.0, 0.0])
+
+            # Also if the sequence is saved, but a frame lacks the segment.
+            balls.GetNthDataNode(2).GetSegmentation().RemoveAllSegments()
+            browser.SetSaveChanges(balls, True)
+            look.SetSegmentOpacity3D("ball", 0.25)
+            problems()
+            self.assertAlmostEqual(look.GetSegmentOpacity3D("ball"), 0.25)
+            still = browser.GetProxyNode(sparse)
+            self.assertIs(logic.sequence_browser(still), browser)
+            browser.SetPlayback(sparse, False)
+            self.assertIsNone(logic.sequence_browser(still))
+            browser.SetPlayback(sparse, True)
+            browser.SetPlaybackRateFps(0.0)
+            self.assertIn("playback rate", problems()[0])
+            browser.SetPlaybackRateFps(4.0)
+            browser.SetRecordingActive(True)
+            self.assertIn("is recording", problems()[0])
+            browser.SetRecordingActive(False)
+            motion.SetAndObserveTransformNodeID(second.GetProxyNode(other).GetID())
+            self.assertIn("Several sequence browsers", problems()[0])
+        finally:
+            added = [scene.GetNthNode(i) for i in range(scene.GetNumberOfNodes())]
+            for node in added:
+                if node.GetID() not in before and scene.IsNodePresent(node):
+                    scene.RemoveNode(node)
 
     def test_scene_capture(self) -> None:
         """Capture a segment, a moved volume, and a model whose transform a

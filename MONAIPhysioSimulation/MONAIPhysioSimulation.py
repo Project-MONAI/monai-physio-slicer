@@ -976,6 +976,7 @@ class MONAIPhysioSimulationWidget(ScriptedLoadableModuleWidget):
             self.helper.log.appendPlainText(
                 f"Simulating {simulation} motion for '{volume.GetName()}'"
             )
+            self.usd = None  # "View USD" must not open that of an earlier run.
             # The shape-model fit downloads registration weights into
             # ./network_weights; run in the cache so they land beside the
             # pretrained network instead of wherever Slicer was started.
@@ -1001,13 +1002,13 @@ class MONAIPhysioSimulationWidget(ScriptedLoadableModuleWidget):
         try:
             result_file = self.vtp_dir / "result.json"
             result = json.loads(result_file.read_text(encoding="utf-8"))
+            self.usd = Path(result["usd"]) if result.get("usd") else None
             for node in self.created:
                 if node is not None and slicer.mrmlScene.IsNodePresent(node):
                     slicer.mrmlScene.RemoveNode(node)
             self.created = self.logic.load_results(
                 result, self.color, self.run_simulation, self.heart_color
             )
-            self.usd = Path(result["usd"]) if result.get("usd") else None
             surfaces = len(result["surfaces"]) + len(result.get("heart_surfaces") or [])
             self.helper.log.appendPlainText(
                 f"Loaded {surfaces} surfaces"

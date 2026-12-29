@@ -51,7 +51,7 @@ def _display_primvars(
     time is the time code of a frame; without one the values always hold.
     """
     import numpy as np
-    from pxr import Usd, Vt
+    from pxr import Usd, UsdGeom, Vt
 
     when = Usd.TimeCode.Default() if time is None else Usd.TimeCode(time)
     display = metadata["display"]
@@ -65,7 +65,9 @@ def _display_primvars(
     expected = {
         "constant": lambda: 1,
         "vertex": lambda: len(mesh.GetPointsAttr().Get(when)),
-        "uniform": lambda: len(mesh.GetFaceVertexCountsAttr().Get(when)),
+        "uniform": lambda: len(
+            UsdGeom.Mesh(mesh.GetPrim()).GetFaceVertexCountsAttr().Get(when)
+        ),
     }
     if interpolation not in expected or len(colors) != expected[interpolation]():
         raise ValueError("Captured colors do not match the exported mesh topology.")
@@ -81,18 +83,49 @@ def _display_primvars(
     )
 
 
-def _color_by_value(prim: Any, metadata: dict[str, Any]) -> None:
+def _field_name(prim: Any, surface: Any, metadata: dict[str, Any]) -> Optional[str]:
+    """The name that the array Slicer shows has in the file, or None.
+
+    The converter renames an array whose name another one has, so the array is
+    found by its values. None also if several arrays fit: the captured colors are
+    right, while a wrong array would not be.
+    """
+    import numpy as np
+    from monai_physio.convert_vtk_to_usd import sanitize_primvar_name
+    from monai_physio.usd_schema import FIELD_PREFIX
+    from pxr import Usd, UsdGeom
+    from vtk.util.numpy_support import vtk_to_numpy
+
+    interpolation = metadata["color_interpolation"]
+    data = (
+        surface.GetPointData() if interpolation == "vertex" else surface.GetCellData()
+    )
+    shown = vtk_to_numpy(data.GetArray(metadata["color_by"]))
+    named = re.compile(
+        re.escape(FIELD_PREFIX + sanitize_primvar_name(metadata["color_by"]))
+        + "(_2|_face)*"
+    )
+    found = []
+    for primvar in UsdGeom.PrimvarsAPI(prim).GetPrimvars():
+        name = primvar.GetPrimvarName()
+        if named.fullmatch(name) and primvar.GetInterpolation() == interpolation:
+            values = np.asarray(primvar.Get(Usd.TimeCode.EarliestTime()))
+            if np.array_equal(shown.astype(values.dtype), values, equal_nan=True):
+                found.append(str(name.removeprefix(FIELD_PREFIX)))
+    return found[0] if len(found) == 1 else None
+
+
+def _color_by_value(prim: Any, surface: Any, metadata: dict[str, Any]) -> None:
     """Have MONAI-Physio's viewer color a surface by the value Slicer shows.
 
     The viewer draws one display color per surface, and colors by values itself.
     """
-    from monai_physio.convert_vtk_to_usd import sanitize_primvar_name
     from monai_physio.usd_schema import write_attributes
     from pxr import Gf
 
-    if not metadata.get("color_by"):
+    field = _field_name(prim, surface, metadata)
+    if field is None:
         return
-    field = sanitize_primvar_name(metadata["color_by"])
     write_attributes(prim, "PhysioSurfaceDisplayAPI", {"color_by": field})
     write_attributes(
         prim, "PhysioFieldAPI",
@@ -512,10 +545,11 @@ def _read_surface(snapshot: Path) -> tuple[dict[str, Any], Any]:
 
 def _animate(
     stage: Any, mesh: Any, frames: list[dict[str, Any]], slicer_colors: bool
-) -> None:
+) -> list[dict[str, Any]]:
     """Write the points, normals, values and colors of each frame of a surface.
 
-    The faces are written per frame only if they differ between frames.
+    The faces are written per frame only if they differ between frames. Returns
+    the metadata of the frames.
     """
     import pyvista as pv
     from monai_physio.convert_vtk_to_usd import (
@@ -524,6 +558,8 @@ def _animate(
         UsdMeshConverter,
         read_vtk_file,
     )
+    from monai_physio.usd_schema import FIELD_PREFIX
+    from pxr import UsdGeom
 
     rate = stage.GetTimeCodesPerSecond()
     codes = [frame["time_s"] * rate for frame in frames]
@@ -532,49 +568,163 @@ def _animate(
         path = Path(work) / "frame.vtp"
         for frame in frames:
             metadata, surface = _read_surface(Path(frame["snapshot"]))
+            for arrays in (surface.GetPointData(), surface.GetCellData()):
+                for index in reversed(range(arrays.GetNumberOfArrays())):
+                    if arrays.GetArray(index) is None:  # text, which cannot be read
+                        arrays.RemoveArray(index)
             pv.wrap(surface).save(path)
             metadatas.append(metadata)
-            meshes.append(read_vtk_file(path))
+            data = read_vtk_file(path)
+            data.colors = None  # Slicer's display decides on the colors, not an array.
+            meshes.append(data)
+    # USD would show the values of another frame where a frame has none, or has some
+    # of another type.
+    def key(array: Any) -> tuple[Any, ...]:
+        return array.name, array.interpolation, array.data_type, array.num_components
+
+    fields = [{key(a) for a in m.generic_arrays} for m in meshes]
+    everywhere = set.intersection(*fields)
+    for data in meshes:
+        data.generic_arrays = [a for a in data.generic_arrays if key(a) in everywhere]
+    name = metadatas[0]["name"]
+    for field in sorted({k[0] for k in set.union(*fields) - everywhere}):
+        print(
+            f"'{name}': left out the values '{field}', which some frames lack or "
+            "have with another type.",
+            flush=True,
+        )
+    # Those of the first frame alone may differ in type or name.
+    for primvar in UsdGeom.PrimvarsAPI(mesh).GetPrimvars():
+        if primvar.GetPrimvarName().startswith(FIELD_PREFIX):
+            mesh.GetPrim().RemoveProperty(primvar.GetName())
     writer = UsdMeshConverter(
         stage, ConversionSettings(triangulate_meshes=False), MaterialManager(stage)
     )
     writer.create_time_varying_mesh(
         meshes, str(mesh.GetPath()), codes, bind_material=False
     )
-    if slicer_colors and any("rgba" in metadata for metadata in metadatas):
-        for code, metadata in zip(codes, metadatas):
+    if slicer_colors and any(
+        "rgba" in metadata or metadata["display"] != metadatas[0]["display"]
+        for metadata in metadatas
+    ):
+        # USD has one interpolation for all frames.
+        kinds = {m.get("color_interpolation", "constant") for m in metadatas}
+        kinds.discard("constant")
+        if len(kinds) > 1:
+            print(
+                f"'{name}': shown in solid colors, since it is colored by point "
+                "values in some frames and by cell values in others.",
+                flush=True,
+            )
+        for code, metadata, data in zip(codes, metadatas, meshes):
+            if len(kinds) > 1:
+                metadata = {**metadata, "color_interpolation": "constant", "rgba": None}
+            elif kinds and "rgba" not in metadata:
+                (kind,) = kinds
+                count = len(
+                    data.points if kind == "vertex" else data.face_vertex_counts
+                )
+                color = [*metadata["display"]["color"], 1.0]
+                metadata = {
+                    **metadata, "color_interpolation": kind, "rgba": [color] * count,
+                }
+            if code == codes[0]:  # The value without a time has it too.
+                _display_primvars(mesh, metadata)
             _display_primvars(mesh, metadata, code)
+    if not slicer_colors:  # An anatomy's color, with Slicer's opacity.
+        for code, metadata in zip(codes, metadatas):
+            mesh.GetDisplayOpacityPrimvar().Set(
+                [float(metadata["display"]["opacity"])], code
+            )
+    # The writer resets the flags.
+    shown = [metadata["display"]["visible"] for metadata in metadatas]
+    _display_flags(mesh, {**metadatas[0]["display"], "visible": any(shown)})
+    if any(shown) and not all(shown):
+        for code, visible in zip(codes, shown):
+            mesh.GetVisibilityAttr().Set(
+                UsdGeom.Tokens.inherited if visible else UsdGeom.Tokens.invisible, code
+            )
     if not stage.HasAuthoredTimeCodeRange():
         stage.SetStartTimeCode(codes[0])
         stage.SetEndTimeCode(codes[-1])
     stage.SetEndTimeCode(max(stage.GetEndTimeCode(), codes[-1]))
+    return metadatas
 
 
-def _add_volumes(snapshots: list[Path], destination: Path) -> None:
-    """Add images, or time series of them, to a USD file, which may be new."""
+def _give_one_type(images: list[Path]) -> None:
+    """Rewrite the images of a series if their voxels differ in type.
+
+    Each was captured in the smallest type that holds its own voxels, but a
+    series has one type. Floating point holds them all.
+    """
+    import itk
+    import numpy as np
+
+    def kind(path: Path) -> Any:
+        mode = itk.CommonEnums.IOFileMode_ReadMode
+        header = itk.ImageIOFactory.CreateImageIO(str(path), mode)
+        header.SetFileName(str(path))
+        header.ReadImageInformation()
+        return header.GetComponentType()
+
+    if len({kind(path) for path in images}) == 1:
+        return
+    common = np.dtype(np.float32)
+    for path in images:  # One frame at a time: a series may not fit in memory.
+        voxels = itk.array_view_from_image(itk.imread(str(path)))
+        common = np.result_type(common, voxels.dtype)
+        del voxels
+    for path in images:
+        image = itk.imread(str(path))
+        cast = itk.image_from_array(itk.array_view_from_image(image).astype(common))
+        cast.CopyInformation(image)
+        itk.imwrite(cast, str(path))
+
+
+def _add_volumes(snapshots: list[Path], destination: Path) -> int:
+    """Add images, or time series of them, to a USD file, which may be new.
+
+    A series that cannot be one image, such as a volume that a transform moves
+    from frame to frame, is left out and named in the output. Returns the number
+    of images written.
+    """
     from monai_physio import ConvertImageToUSD
     from monai_physio.convert_vtk_to_usd import sanitize_primvar_name
 
     metadatas = [json.loads(s.read_text(encoding="utf-8")) for s in snapshots]
-    names = _prim_names([sanitize_primvar_name(m["name"]) for m in metadatas])
-    for index, (name, metadata, snapshot) in enumerate(
-        zip(names, metadatas, snapshots)
-    ):
+    # Nothing may be left of a name in another script.
+    names = _prim_names(
+        [sanitize_primvar_name(m["name"]) or "Volume" for m in metadatas]
+    )
+    written = 0
+    for name, metadata, snapshot in zip(names, metadatas, snapshots):
         progress(95, f"Writing volume '{metadata['name']}'")
         frames = metadata.get("frames") or [{"snapshot": str(snapshot)}]
+        images = [Path(f["snapshot"]).parent / metadata["volume"] for f in frames]
+        _give_one_type(images)
         convert = ConvertImageToUSD(
             name,
-            [Path(f["snapshot"]).parent / metadata["volume"] for f in frames],
+            images,
             [f["time_s"] for f in frames] if len(frames) > 1 else None,
         )
         if metadata["labelmap"]:
             convert.set_quantity("label", "1", role="labelmap")
         # Slices of several images would cover each other: show the first.
         convert.set_display(
-            planes=() if index else ("coronal",),
+            planes=() if written else ("coronal",),
             window=tuple(metadata["window"]) if metadata["window"] else None,
         )
-        convert.add_to_usd(destination)
+        try:
+            convert.add_to_usd(destination)
+        except ValueError as error:
+            print(
+                f"Skipped '{metadata['name']}': {error}. The frames of a volume "
+                "must have the same size and position.",
+                flush=True,
+            )
+            continue
+        written += 1
+    return written
 
 
 def _convert(
@@ -699,10 +849,21 @@ def _convert(
             if mesh_type != "surface":
                 metadata = {k: v for k, v in metadata.items() if k != "rgba"}
             _material(stage, mesh, metadata, slicer_looks)
-            if mesh_type == "surface":
-                _color_by_value(prim, metadata)
-        if frames:
-            _animate(stage, UsdGeom.Mesh(prim), frames, anatomy is None)
+        shown = [metadata]
+        if frames and mesh_type == "surface":
+            shown = _animate(stage, UsdGeom.Mesh(prim), frames, anatomy is None)
+        if (
+            anatomy is None and mesh_type == "surface" and metadata.get("color_by")
+            and len({(m.get("color_by"), m.get("color_interpolation")) for m in shown})
+            == 1
+        ):
+            # After the animation, which names the arrays of all frames. The viewer
+            # has one range for all of them.
+            lows, highs = zip(*(m["color_range"] for m in shown))
+            _color_by_value(
+                prim, polydata[index],
+                {**metadata, "color_range": [min(lows), max(highs)]},
+            )
         prim.SetDisplayName(metadata["name"])
         prim.SetCustomDataByKey(
             "slicer:metadata", json.dumps(metadata, ensure_ascii=True)
@@ -755,8 +916,8 @@ def export_snapshots(
         surfaces = [s for s in snapshots if s not in volumes]
         if surfaces:
             _convert(surfaces, temporary, colors, mesh_type, resolution)
-        if volumes:
-            _add_volumes(volumes, temporary)
+        if volumes and not _add_volumes(volumes, temporary) and not surfaces:
+            raise ValueError("No volume could be converted.")
         _place(temporary, output, overwrite)
     return output
 

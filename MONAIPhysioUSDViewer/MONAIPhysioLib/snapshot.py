@@ -22,9 +22,10 @@ def capture_model(model: Any, directory: Path) -> Path:
     if model is None or not model.IsA("vtkMRMLModelNode"):
         raise ValueError("Select a Slicer model node.")
     source = model.GetPolyData()
-    display = model.GetDisplayNode()
-    if source is None or not source.GetNumberOfPoints() or display is None:
+    own = model.GetDisplayNode()
+    if source is None or not source.GetNumberOfPoints() or own is None:
         raise ValueError("The model needs a polygonal surface and display node.")
+    display, folder_opacity = _display_in_effect(model, own)
     if source.GetNumberOfLines() or source.GetNumberOfVerts():
         raise ValueError(
             "Only surface models are supported, not lines or point clouds."
@@ -37,7 +38,7 @@ def capture_model(model: Any, directory: Path) -> Path:
         raise ValueError("Disable model clipping before export.")
     if display.GetFrontfaceCulling():
         raise ValueError("Front-face culling is not supported; disable it for export.")
-    if model.GetNumberOfDisplayNodes() != 1 or display.GetNumberOfViewNodeIDs():
+    if model.GetNumberOfDisplayNodes() != 1 or own.GetNumberOfViewNodeIDs():
         raise ValueError("Use one display node visible in all 3D views for export.")
 
     transform = vtk.vtkGeneralTransform()
@@ -53,15 +54,7 @@ def capture_model(model: Any, directory: Path) -> Path:
     triangles.Update()
     poly = vtk.vtkPolyData()
     poly.DeepCopy(triangles.GetOutput())
-    if _is_mirrored(transform, source.GetCenter()):
-        # Mirroring points leaves the polygons' vertex order as it was, which
-        # then winds clockwise from outside: USD would take the faces as inward.
-        reverse = vtk.vtkReverseSense()
-        reverse.SetInputData(poly)
-        reverse.ReverseCellsOn()
-        reverse.ReverseNormalsOff()  # the transform already mirrored these
-        reverse.Update()
-        poly.DeepCopy(reverse.GetOutput())
+    _keep_outward(poly, transform, source.GetCenter())
     if not poly.GetNumberOfPolys():
         raise ValueError("The model contains no surface faces.")
     names = vtk.vtkStringArray()
@@ -77,8 +70,8 @@ def capture_model(model: Any, directory: Path) -> Path:
         "parent_transform_id": model.GetTransformNodeID(),
         "display": {
             "color": list(display.GetColor()),
-            "opacity": display.GetOpacity(),
-            "visible": bool(display.GetVisibility() and display.GetVisibility3D()),
+            "opacity": folder_opacity * display.GetOpacity(),
+            "visible": bool(own.GetVisibility() and own.GetVisibility3D()),
             "backface_culling": bool(display.GetBackfaceCulling()),
             "ambient": display.GetAmbient(),
             "diffuse": display.GetDiffuse(),
@@ -99,6 +92,22 @@ def capture_model(model: Any, directory: Path) -> Path:
     return _save_surface(poly, metadata, directory, display)
 
 
+def _display_in_effect(node: Any, display: Any) -> tuple[Any, float]:
+    """The display node whose properties Slicer uses, and the folders' opacity.
+
+    A folder can apply its color and other properties to what it contains.
+    """
+    import slicer
+
+    if not display.GetFolderDisplayOverrideAllowed():
+        return display, 1.0
+    folders = slicer.vtkMRMLFolderDisplayNode
+    return (
+        folders.GetOverridingHierarchyDisplayNode(node) or display,
+        folders.GetHierarchyOpacity(node),
+    )
+
+
 def capture_segment(segmentation: Any, segment_id: str, directory: Path) -> Path:
     """Capture the closed surface of one segment as a snapshot like a model's.
 
@@ -111,6 +120,8 @@ def capture_segment(segmentation: Any, segment_id: str, directory: Path) -> Path
     display = segmentation.GetDisplayNode()
     if segment is None or display is None:
         raise ValueError("The segment or the segmentation's display is missing.")
+    if display.GetClipping():
+        raise ValueError("Disable the segmentation's clipping before export.")
     poly = vtk.vtkPolyData()
     logic = slicer.vtkSlicerSegmentationsModuleLogic
     if (
@@ -121,6 +132,18 @@ def capture_segment(segmentation: Any, segment_id: str, directory: Path) -> Path
     triangles = vtk.vtkTriangleFilter()
     triangles.SetInputData(poly)
     triangles.Update()
+    surface = triangles.GetOutput()
+    # The surface is in the world already: its points have been transformed.
+    transform = vtk.vtkGeneralTransform()
+    slicer.vtkMRMLTransformNode.GetTransformBetweenNodes(
+        segmentation.GetParentTransformNode(), None, transform
+    )
+    _keep_outward(surface, transform, surface.GetCenter())
+    shown, folder_opacity = _display_in_effect(segmentation, display)
+    # The segment's color, or the one that the display has in its place.
+    color = (
+        display.GetSegmentColor(segment_id) if shown is display else shown.GetColor()
+    )
     metadata: dict[str, Any] = {
         "version": 1,
         "mesh": "model.vtp",
@@ -128,15 +151,25 @@ def capture_segment(segmentation: Any, segment_id: str, directory: Path) -> Path
         "node_id": segmentation.GetID(),
         "attributes": {},
         "display": {
-            "color": list(segment.GetColor()),
-            "opacity": display.GetSegmentOpacity3D(segment_id) * display.GetOpacity3D(),
-            "visible": True,
+            "color": [float(c) for c in color],
+            "opacity": (
+                folder_opacity
+                * display.GetSegmentOpacity3D(segment_id)
+                * display.GetOpacity3D()
+                * shown.GetOpacity()
+            ),
+            "visible": bool(
+                display.GetVisibility()
+                and display.GetVisibility3D()
+                and display.GetSegmentVisibility(segment_id)
+                and display.GetSegmentVisibility3D(segment_id)
+            ),
             "backface_culling": False,
             "specular": 0.0,
             "specular_power": 1.0,
         },
     }
-    return _save_surface(triangles.GetOutput(), metadata, directory)
+    return _save_surface(surface, metadata, directory)
 
 
 def capture_volume(volume: Any, directory: Path) -> Path:
@@ -192,8 +225,8 @@ def capture_volume(volume: Any, directory: Path) -> Path:
 def _supported_voxels(image: Any) -> Any:
     """The image, with voxels cast if ITK's Python cannot read their type.
 
-    Such whole numbers become 16-bit if they fit, else floating point, which
-    is exact up to 2^24.
+    Such whole numbers become 16-bit if they fit, else floating point, with 64
+    bits if 32 would round them.
     """
     if image.GetScalarType() in (
         vtk.VTK_UNSIGNED_CHAR, vtk.VTK_SHORT, vtk.VTK_UNSIGNED_SHORT,
@@ -201,12 +234,16 @@ def _supported_voxels(image: Any) -> Any:
     ):
         return image
     low, high = image.GetScalarRange()
+    if max(-low, high) >= 2**53:
+        raise ValueError("Whole numbers of 2^53 or more are too large.")
     cast = vtk.vtkImageCast()
     cast.SetInputData(image)
     if -32768 <= low and high <= 32767:
         cast.SetOutputScalarTypeToShort()
-    else:
+    elif max(-low, high) <= 2**24:
         cast.SetOutputScalarTypeToFloat()
+    else:
+        cast.SetOutputScalarTypeToDouble()
     cast.Update()
     return cast.GetOutput()
 
@@ -253,6 +290,22 @@ def _save_surface(
     path = directory / "snapshot.json"
     path.write_text(json.dumps(metadata, ensure_ascii=True), encoding="utf-8")
     return path
+
+
+def _keep_outward(poly: Any, transform: Any, point: Any) -> None:
+    """Turn the faces of a transformed surface outward again if it was mirrored.
+
+    Mirroring points leaves the polygons' vertex order as it was, which then
+    winds clockwise from outside: USD would take the faces as inward.
+    """
+    if not _is_mirrored(transform, point):
+        return
+    reverse = vtk.vtkReverseSense()
+    reverse.SetInputData(poly)
+    reverse.ReverseCellsOn()
+    reverse.ReverseNormalsOff()  # the transform already mirrored these
+    reverse.Update()
+    poly.DeepCopy(reverse.GetOutput())
 
 
 def _is_mirrored(transform: Any, point: Any) -> bool:
