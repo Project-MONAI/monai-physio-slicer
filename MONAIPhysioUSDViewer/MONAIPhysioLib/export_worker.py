@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import locale
 import math
 import os
 import re
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Optional
@@ -562,12 +564,14 @@ def _animate(
     from pxr import UsdGeom
 
     rate = stage.GetTimeCodesPerSecond()
-    codes = [frame["time_s"] * rate for frame in frames]
+    codes = [round(frame["time_s"] * rate, 9) for frame in frames]  # As of a field.
     metadatas, meshes = [], []
     with tempfile.TemporaryDirectory(prefix="slicer-usd-frames-") as work:
         path = Path(work) / "frame.vtp"
         for frame in frames:
             metadata, surface = _read_surface(Path(frame["snapshot"]))
+            if frame.get("hidden"):
+                metadata["display"]["visible"] = False
             for arrays in (surface.GetPointData(), surface.GetCellData()):
                 for index in reversed(range(arrays.GetNumberOfArrays())):
                     if arrays.GetArray(index) is None:  # text, which cannot be read
@@ -576,6 +580,10 @@ def _animate(
             metadatas.append(metadata)
             data = read_vtk_file(path)
             data.colors = None  # Slicer's display decides on the colors, not an array.
+            if metadata.get("drawing") and not metadata["display"]["visible"]:
+                # MONAI-Physio's viewer does not play the visibility, and would show
+                # the arrows of another frame. Faces without an area are not drawn.
+                data.points[:] = data.points[0]
             meshes.append(data)
     # USD would show the values of another frame where a frame has none, or has some
     # of another type.
@@ -727,6 +735,49 @@ def _add_volumes(snapshots: list[Path], destination: Path) -> int:
     return written
 
 
+def _add_fields(snapshots: list[Path], destination: Path) -> int:
+    """Add velocity and displacement fields, or time series of them, to a USD file,
+    which may be new.
+
+    A field that cannot be written is left out and named in the output. A grid holds
+    zeros, which mean that nothing is there, in the frames in which it moves nothing.
+    Returns the number of fields written.
+    """
+    import itk
+    from monai_physio import ConvertFieldsToUSD
+    from monai_physio.convert_vtk_to_usd import sanitize_primvar_name
+
+    metadatas = [json.loads(s.read_text(encoding="utf-8")) for s in snapshots]
+    names = _prim_names(
+        [sanitize_primvar_name(m["name"]) or "Field" for m in metadatas]
+    )
+    written = 0
+    for name, metadata, snapshot in zip(names, metadatas, snapshots):
+        progress(95, f"Writing field '{metadata['name']}'")
+        frames = metadata.get("frames") or [{"snapshot": str(snapshot)}]
+        files = [Path(f["snapshot"]).parent / metadata["field"] for f in frames]
+        try:
+            still = None
+            if any(f.get("hidden") for f in frames):
+                still = itk.imread(str(files[0]))
+                itk.array_view_from_image(still)[:] = 0
+            convert = ConvertFieldsToUSD(
+                name,
+                [still if f.get("hidden") else file for f, file in zip(frames, files)],
+                [f["time_s"] for f in frames] if len(frames) > 1 else None,
+            )
+            if "quantity" in metadata:  # A transform, whose vectors have no name.
+                convert.set_field(metadata["quantity"], metadata["factor"])
+            if not metadata["shown"]:
+                convert.set_display("none")
+            convert.add_to_usd(destination)
+        except Exception as error:  # It must not cost the rest of the scene.
+            print(f"Skipped the field '{metadata['name']}': {error}.", flush=True)
+            continue
+        written += 1
+    return written
+
+
 def _convert(
     snapshots: list[Path], destination: Path, colors: str = "slicer",
     mesh_type: str = "surface", resolution: float = DEFAULT_RESOLUTION_MM,
@@ -748,6 +799,8 @@ def _convert(
     one color per model, as Slicer's per-point or per-cell colors do not
     map onto the new cells. A model too small or thin for one element is
     left out and named in the output; if no model can be meshed, ValueError.
+    Drawings, such as arrows and streamlines, always stay surfaces with the colors
+    that Slicer gives them.
 
     A snapshot with "frames" is a surface that changes over time; its frames
     become time samples (see _animate).
@@ -789,6 +842,9 @@ def _convert(
                 f"Meshing {mesh_type} ({index + 1} of {len(names)})",
             )
             path = f"/World/SlicerModel/{name}"
+            if metadata.get("drawing"):
+                meshed.append(index)
+                continue
             try:
                 _volume_mesh(
                     stage, path, surface, mesh_type, resolution,
@@ -811,6 +867,7 @@ def _convert(
             )
         names = [names[i] for i in meshed]
         metadatas = [metadatas[i] for i in meshed]
+        polydata = [polydata[i] for i in meshed]
     # Materials the converter made from colormaps; replaced below.
     looks_root = stage.GetPrimAtPath("/World/Looks")
     converter_looks = (
@@ -836,7 +893,10 @@ def _convert(
             raise RuntimeError(f"Expected a model mesh at /World/SlicerModel/{name}.")
         mesh = UsdGeom.PointBased(prim)
         frames = metadata.pop("frames", None)
-        if anatomy is not None:
+        drawing = metadata.get("drawing", False)
+        is_surface = drawing or mesh_type == "surface"
+        slicer_colors = drawing or anatomy is None
+        if not slicer_colors:
             chosen, how = _anatomy_material(anatomy, mesh, metadata, groups)
             prim.SetCustomDataByKey("monai_physio:anatomy", chosen)
             material = anatomy.resolve_anatomy_type(chosen)
@@ -846,14 +906,17 @@ def _convert(
                 flush=True,
             )
         else:
-            if mesh_type != "surface":
-                metadata = {k: v for k, v in metadata.items() if k != "rgba"}
+            if not is_surface:
+                metadata = {
+                    k: v for k, v in metadata.items()
+                    if k not in ("rgba", "color_interpolation")
+                }
             _material(stage, mesh, metadata, slicer_looks)
         shown = [metadata]
-        if frames and mesh_type == "surface":
-            shown = _animate(stage, UsdGeom.Mesh(prim), frames, anatomy is None)
+        if frames and is_surface:
+            shown = _animate(stage, UsdGeom.Mesh(prim), frames, slicer_colors)
         if (
-            anatomy is None and mesh_type == "surface" and metadata.get("color_by")
+            slicer_colors and is_surface and metadata.get("color_by")
             and len({(m.get("color_by"), m.get("color_interpolation")) for m in shown})
             == 1
         ):
@@ -887,8 +950,8 @@ def export_snapshots(
     resolution: float = DEFAULT_RESOLUTION_MM,
 ) -> Path:
     """Export one or more snapshots to a single USD, atomically replacing only
-    when authorized. Surfaces become sibling meshes under /World/SlicerModel, and
-    volumes images under /World/Images.
+    when authorized. Surfaces become sibling meshes under /World/SlicerModel,
+    volumes images under /World/Images, and fields go under /World/Fields.
 
     colors is "slicer" (each model's Slicer display color via USD Preview
     Surface) or "anatomy" (MONAI-Physio's anatomy material for its name).
@@ -909,15 +972,22 @@ def export_snapshots(
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="slicer-usd-", dir=output.parent) as work:
         temporary = Path(work) / output.name
-        volumes = [
-            s for s in snapshots
-            if "volume" in json.loads(s.read_text(encoding="utf-8"))
-        ]
-        surfaces = [s for s in snapshots if s not in volumes]
+        volumes, fields, surfaces = [], [], []
+        for snapshot in snapshots:
+            metadata = json.loads(snapshot.read_text(encoding="utf-8"))
+            (
+                volumes if "volume" in metadata
+                else fields if "field" in metadata else surfaces
+            ).append(snapshot)
         if surfaces:
             _convert(surfaces, temporary, colors, mesh_type, resolution)
-        if volumes and not _add_volumes(volumes, temporary) and not surfaces:
-            raise ValueError("No volume could be converted.")
+        written = len(surfaces)
+        if volumes:
+            written += _add_volumes(volumes, temporary)
+        if fields:
+            written += _add_fields(fields, temporary)
+        if not written:
+            raise ValueError("No volume or field could be converted.")
         _place(temporary, output, overwrite)
     return output
 
@@ -938,6 +1008,10 @@ def main(argv: Optional[list[str]] = None) -> None:
     parser.add_argument("--resolution", type=float, default=DEFAULT_RESOLUTION_MM,
                         help="Element size in mm for tetrahedra or hexahedra")
     args = parser.parse_args(argv)
+    if sys.platform == "win32":
+        # ITK opens files with the C library, which takes their names to be in the
+        # code page of Windows, not in UTF-8, unless told so.
+        locale.setlocale(locale.LC_CTYPE, ".UTF-8")
     progress(5, "Loading MONAI-Physio")
     output = export_snapshots(
         args.snapshots, args.output, args.overwrite, args.colors,

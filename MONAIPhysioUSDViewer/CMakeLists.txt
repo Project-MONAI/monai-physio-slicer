@@ -7,6 +7,7 @@ set(MODULE_PYTHON_SCRIPTS
   MONAIPhysioLib/__init__.py
   MONAIPhysioLib/helper.py
   MONAIPhysioLib/snapshot.py
+  MONAIPhysioLib/fields.py
   MONAIPhysioLib/export_worker.py
   MONAIPhysioLib/respiratory_simulation_worker.py
   MONAIPhysioLib/cardiac_simulation_worker.py

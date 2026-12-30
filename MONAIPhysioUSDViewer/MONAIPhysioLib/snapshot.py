@@ -4,15 +4,25 @@
 from __future__ import annotations
 
 import json
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Optional
 
 import vtk
 
+# Radius of the tubes that lines become, which Slicer draws a few pixels wide.
+LINE_RADIUS_MM = 0.3
 
-def capture_model(model: Any, directory: Path) -> Path:
+
+class NothingDrawnError(ValueError):
+    """An object that shows nothing now, but may in other frames of a sequence."""
+
+
+def capture_model(model: Any, directory: Path, drawing: bool = False) -> Path:
     """Capture one surface model without mutating its mesh or MRML nodes.
 
+    A volumetric mesh is captured as its outer surface, and lines as thin tubes.
+    Lines, and a model that is a drawing of a field, are never filled with cells.
     World RAS coordinates are serialized for the external MONAI-Physio worker.
     Unsupported display modes fail explicitly instead of silently changing
     appearance. Phong lighting parameters are retained for approximate mapping.
@@ -21,15 +31,18 @@ def capture_model(model: Any, directory: Path) -> Path:
 
     if model is None or not model.IsA("vtkMRMLModelNode"):
         raise ValueError("Select a Slicer model node.")
-    source = model.GetPolyData()
     own = model.GetDisplayNode()
-    if source is None or not source.GetNumberOfPoints() or own is None:
+    source = _drawn_surface(model)
+    if source is None or own is None:
         raise ValueError("The model needs a polygonal surface and display node.")
+    if not source.GetNumberOfCells():
+        raise NothingDrawnError("The model has no cells to draw.")
     display, folder_opacity = _display_in_effect(model, own)
-    if source.GetNumberOfLines() or source.GetNumberOfVerts():
-        raise ValueError(
-            "Only surface models are supported, not lines or point clouds."
-        )
+    lines = source.GetNumberOfLines() > 0
+    if source.GetNumberOfVerts() or (
+        lines and (source.GetNumberOfPolys() or source.GetNumberOfStrips())
+    ):
+        raise ValueError("Only surfaces or lines are supported, not points or a mix.")
     if display.GetRepresentation() != 2:
         raise ValueError("Switch the model's display representation to Surface.")
     if display.GetTextureImageDataConnection() is not None:
@@ -50,13 +63,22 @@ def capture_model(model: Any, directory: Path) -> Path:
     world.SetTransform(transform)
     world.Update()
     triangles = vtk.vtkTriangleFilter()
-    triangles.SetInputConnection(world.GetOutputPort())
+    if lines:
+        tubes = vtk.vtkTubeFilter()
+        tubes.SetInputConnection(world.GetOutputPort())
+        tubes.SetRadius(LINE_RADIUS_MM)
+        tubes.SetNumberOfSides(8)
+        tubes.CappingOn()
+        triangles.SetInputConnection(tubes.GetOutputPort())
+    else:
+        triangles.SetInputConnection(world.GetOutputPort())
     triangles.Update()
     poly = vtk.vtkPolyData()
     poly.DeepCopy(triangles.GetOutput())
-    _keep_outward(poly, transform, source.GetCenter())
+    if not lines:
+        _keep_outward(poly, transform, source.GetCenter())
     if not poly.GetNumberOfPolys():
-        raise ValueError("The model contains no surface faces.")
+        raise NothingDrawnError("The model has no surface to draw.")
     names = vtk.vtkStringArray()
     model.GetAttributeNames(names)
     attributes = {names.GetValue(i): model.GetAttribute(names.GetValue(i))
@@ -68,28 +90,65 @@ def capture_model(model: Any, directory: Path) -> Path:
         "node_id": model.GetID(),
         "attributes": attributes,
         "parent_transform_id": model.GetTransformNodeID(),
-        "display": {
-            "color": list(display.GetColor()),
-            "opacity": folder_opacity * display.GetOpacity(),
-            "visible": bool(own.GetVisibility() and own.GetVisibility3D()),
-            "backface_culling": bool(display.GetBackfaceCulling()),
-            "ambient": display.GetAmbient(),
-            "diffuse": display.GetDiffuse(),
-            "specular": display.GetSpecular(),
-            "specular_power": display.GetPower(),
-            "lighting": bool(display.GetLighting()),
-            "interpolation": display.GetInterpolation(),
-            "scalar_visibility": bool(display.GetScalarVisibility()),
-            "scalar_range": list(display.GetScalarRange()),
-            "scalar_range_flag": display.GetScalarRangeFlag(),
-            "active_scalar": display.GetActiveScalarName(),
-        },
+        "drawing": lines or drawing,
+        "display": appearance(
+            display,
+            folder_opacity * display.GetOpacity(),
+            bool(own.GetVisibility() and own.GetVisibility3D()),
+        ),
         "warnings": [
             "Lighting, ambient/diffuse coefficients and Phong specularity are "
             "renderer-dependent; Preview Surface is an approximation."
         ],
     }
-    return _save_surface(poly, metadata, directory, display)
+    colors = None
+    if display.GetScalarVisibility():
+        colors = partial(_capture_colors, display=display)
+    return save_surface(poly, metadata, directory, not display.GetInterpolation(), colors)
+
+
+def _drawn_surface(model: Any) -> Any:
+    """The polygons or lines of a model, or the outer surface of its cells."""
+    surface = model.GetPolyData()
+    if surface is not None or model.GetMesh() is None:
+        return surface
+    outside = vtk.vtkDataSetSurfaceFilter()
+    outside.SetInputData(model.GetMesh())
+    outside.Update()
+    surface = outside.GetOutput()
+    display = model.GetDisplayNode()
+    shown = display.GetActiveScalarName() if display is not None else None
+    data = surface.GetPointData()
+    for index in reversed(range(data.GetNumberOfArrays())):
+        # A field keeps the vectors in the axes of the file; a surface would not.
+        array = data.GetArray(index)
+        if (
+            array is not None
+            and array.GetNumberOfComponents() == 3
+            and array.GetName() != shown
+        ):
+            data.RemoveArray(index)
+    return surface
+
+
+def appearance(display: Any, opacity: float, visible: bool) -> dict[str, Any]:
+    """How a display node shows a surface."""
+    return {
+        "color": list(display.GetColor()),
+        "opacity": opacity,
+        "visible": visible,
+        "backface_culling": bool(display.GetBackfaceCulling()),
+        "ambient": display.GetAmbient(),
+        "diffuse": display.GetDiffuse(),
+        "specular": display.GetSpecular(),
+        "specular_power": display.GetPower(),
+        "lighting": bool(display.GetLighting()),
+        "interpolation": display.GetInterpolation(),
+        "scalar_visibility": bool(display.GetScalarVisibility()),
+        "scalar_range": list(display.GetScalarRange()),
+        "scalar_range_flag": display.GetScalarRangeFlag(),
+        "active_scalar": display.GetActiveScalarName(),
+    }
 
 
 def _display_in_effect(node: Any, display: Any) -> tuple[Any, float]:
@@ -169,7 +228,7 @@ def capture_segment(segmentation: Any, segment_id: str, directory: Path) -> Path
             "specular_power": 1.0,
         },
     }
-    return _save_surface(surface, metadata, directory)
+    return save_surface(surface, metadata, directory)
 
 
 def capture_volume(volume: Any, directory: Path) -> Path:
@@ -248,27 +307,33 @@ def _supported_voxels(image: Any) -> Any:
     return cast.GetOutput()
 
 
-def join_frames(snapshots: list[Path], times_s: list[float]) -> Path:
-    """Make the snapshots of one object over time into one, the first."""
-    first = snapshots[0]
+def join_frames(snapshots: list[Optional[Path]], times_s: list[float]) -> Path:
+    """Make the snapshots of one object over time into one, the first.
+
+    The object is hidden where it has none, which not all frames may lack.
+    """
+    first = next(snapshot for snapshot in snapshots if snapshot is not None)
     metadata = json.loads(first.read_text(encoding="utf-8"))
     metadata["frames"] = [
-        {"time_s": time_s, "snapshot": str(snapshot)}
+        {
+            "time_s": time_s, "snapshot": str(snapshot or first),
+            "hidden": snapshot is None,
+        }
         for time_s, snapshot in zip(times_s, snapshots)
     ]
     first.write_text(json.dumps(metadata, ensure_ascii=True), encoding="utf-8")
     return first
 
 
-def _save_surface(
-    poly: Any, metadata: dict[str, Any], directory: Path, display: Any = None
+def save_surface(
+    poly: Any, metadata: dict[str, Any], directory: Path, flat: bool = False,
+    colors: Optional[Callable[[Any, dict[str, Any]], None]] = None,
 ) -> Path:
     """Write a triangulated surface and its metadata as a snapshot.
 
-    display is the model's display node, for its shading and scalar colors;
-    without one the surface is smooth and has its solid color.
+    Its faces are shaded flat or smooth. colors, if any, adds the colors of the
+    points or cells of the surface to the metadata.
     """
-    flat = display is not None and display.GetInterpolation() == 0
     # Explicit normals preserve Slicer's flat/smooth interpolation choice.
     normals = vtk.vtkPolyDataNormals()
     normals.SetInputData(poly)
@@ -279,8 +344,8 @@ def _save_surface(
     normals.Update()
     # Splitting flat faces changes vertex count; capture scalar colors afterward.
     poly.DeepCopy(normals.GetOutput())
-    if display is not None and display.GetScalarVisibility():
-        _capture_colors(poly, display, metadata)
+    if colors is not None:
+        colors(poly, metadata)
     directory.mkdir(parents=True, exist_ok=True)
     writer = vtk.vtkXMLPolyDataWriter()
     writer.SetFileName(str(directory / "model.vtp"))
@@ -298,7 +363,7 @@ def _keep_outward(poly: Any, transform: Any, point: Any) -> None:
     Mirroring points leaves the polygons' vertex order as it was, which then
     winds clockwise from outside: USD would take the faces as inward.
     """
-    if not _is_mirrored(transform, point):
+    if not is_mirrored(transform, point):
         return
     reverse = vtk.vtkReverseSense()
     reverse.SetInputData(poly)
@@ -308,7 +373,7 @@ def _keep_outward(poly: Any, transform: Any, point: Any) -> None:
     poly.DeepCopy(reverse.GetOutput())
 
 
-def _is_mirrored(transform: Any, point: Any) -> bool:
+def is_mirrored(transform: Any, point: Any) -> bool:
     """Whether the transform swaps handedness, e.g. a reflection.
 
     The sign of its Jacobian determinant is the same everywhere for an
@@ -320,7 +385,14 @@ def _is_mirrored(transform: Any, point: Any) -> bool:
     return vtk.vtkMath.Determinant3x3(derivative) < 0
 
 
-def _capture_colors(poly: Any, display: Any, metadata: dict[str, Any]) -> None:
+def set_rgba(metadata: dict[str, Any], colors: Any, on_points: bool = True) -> None:
+    """Add colors, an array of bytes, to the metadata of a surface."""
+    metadata["rgba"] = [[v / 255.0 for v in colors.GetTuple4(i)]
+                        for i in range(colors.GetNumberOfTuples())]
+    metadata["color_interpolation"] = "vertex" if on_points else "uniform"
+
+
+def _capture_colors(poly: Any, metadata: dict[str, Any], display: Any) -> None:
     """Bake Slicer's selected point/cell lookup-table colors into the snapshot."""
     name = display.GetActiveScalarName()
     location = display.GetActiveAttributeLocation()
@@ -346,15 +418,15 @@ def _capture_colors(poly: Any, display: Any, metadata: dict[str, Any]) -> None:
         lookup.SetRange(display.GetScalarRange())
     elif flag == display.UseDataTypeScalarRange:
         lookup.SetRange(values.GetDataTypeMin(), values.GetDataTypeMax())
+    if lookup.IsA("vtkLookupTable"):
+        # DeepCopy() leaves out the colors of the values outside the range.
+        lookup.BuildSpecialColors()
     mode = (
         vtk.VTK_COLOR_MODE_DIRECT_SCALARS
         if flag == display.UseDirectMapping
         else vtk.VTK_COLOR_MODE_MAP_SCALARS
     )
-    colors = lookup.MapScalars(values, mode, -1)
-    metadata["rgba"] = [[v / 255.0 for v in colors.GetTuple4(i)]
-                        for i in range(colors.GetNumberOfTuples())]
-    metadata["color_interpolation"] = "vertex" if point_colors else "uniform"
+    set_rgba(metadata, lookup.MapScalars(values, mode, -1), point_colors)
     if mode == vtk.VTK_COLOR_MODE_MAP_SCALARS and values.GetNumberOfComponents() == 1:
         # The values shown, for viewers that color by a value themselves.
         metadata["color_by"] = values.GetName()

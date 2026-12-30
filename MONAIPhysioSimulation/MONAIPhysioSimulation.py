@@ -27,6 +27,7 @@ _SIBLING = Path(__file__).resolve().parent.parent / "MONAIPhysioUSDViewer"
 if _SIBLING.is_dir() and str(_SIBLING) not in sys.path:
     sys.path.append(str(_SIBLING))
 
+from MONAIPhysioLib.fields import displacement_transform  # noqa: E402
 from MONAIPhysioLib.helper import MONAIPhysioHelper  # noqa: E402
 from MONAIPhysioLib.runtime import python_slicer  # noqa: E402
 from MONAIPhysioLib.segmenters import (  # noqa: E402
@@ -93,6 +94,7 @@ SIMULATIONS: dict[str, dict[str, Any]] = {
         "worker": "respiratory_simulation_worker.py",
         "organs": ("respiratory",),
         "images": "Lung 4D-CT",
+        "motion": "Lung motion",
         "browser": "Respiratory motion",
         "stage": "respiratory stage",
         "usd_suffix": "respiration",
@@ -104,6 +106,7 @@ SIMULATIONS: dict[str, dict[str, Any]] = {
         "worker": "cardiac_simulation_worker.py",
         "organs": ("cardiac",),
         "images": "Heart 4D-CT",
+        "motion": "Heart motion",
         "browser": "Cardiac motion",
         "stage": "cardiac stage",
         "usd_suffix": "heartbeat",
@@ -115,6 +118,7 @@ SIMULATIONS: dict[str, dict[str, Any]] = {
         "worker": "combined_simulation_worker.py",
         "organs": ("respiratory", "cardiac"),
         "images": "Lung and heart 4D-CT",
+        "motion": "Lung and heart motion",
         "browser": "Respiratory and cardiac motion",
         "stage": "breathing cycle fraction",
         "usd_suffix": "simulation",
@@ -154,8 +158,9 @@ class MONAIPhysioSimulation(ScriptedLoadableModule):
             "heartbeat with a pretrained network. Respiratory and cardiac: "
             "does both and composes the two motions in one animation, with the "
             "heart beating independently of the breath. Writes the surfaces "
-            "(VTP/) and optionally a warped 4D-CT (CT/) and an animated USD to "
-            "one output folder; results load as Slicer sequences.\n\n"
+            "(VTP/) and optionally a warped 4D-CT (CT/), motion fields (Motion/) "
+            "and an animated USD to one output folder; results load as Slicer "
+            "sequences.\n\n"
             "Requirements: a CUDA GPU supported by the installed PyTorch, "
             "with 16 GB or more of memory (about 15 GB used in testing), and "
             "about 40 GB of free system memory (RAM plus page file) for a "
@@ -244,6 +249,7 @@ class MONAIPhysioSimulationLogic(ScriptedLoadableModuleLogic):
         simpleware_exe: Optional[str] = None,
         heart_color: tuple[float, float, float] = HEART_COLOR,
         cardiac_cycles_per_minute: float = 60.0,
+        motion_dir: Optional[Path] = None,
     ) -> list[str]:
         """Worker command line. For the combined simulation cycles_per_minute is
         the breathing rate and cardiac_cycles_per_minute the heart rate; the
@@ -265,6 +271,8 @@ class MONAIPhysioSimulationLogic(ScriptedLoadableModuleLogic):
         ]
         if ct_dir is not None:
             arguments.extend(["--ct-dir", str(ct_dir)])
+        if motion_dir is not None:
+            arguments.extend(["--motion-dir", str(motion_dir)])
         if usd_dir is not None:
             arguments.extend(["--usd-dir", str(usd_dir), "--usd-colors", usd_colors])
             arguments.extend(["--slicer-color", *(f"{c:.6g}" for c in slicer_color)])
@@ -338,10 +346,10 @@ class MONAIPhysioSimulationLogic(ScriptedLoadableModuleLogic):
         simulation: str = "respiratory",
         heart_color: tuple[float, float, float] = HEART_COLOR,
     ) -> list[Any]:
-        """Build a surface sequence per organ, and a CT sequence if one was
-        written, under one browser. The color is the first organ's, the
-        heart_color the heart's in the combined simulation. Returns the created
-        nodes so a rerun can replace them."""
+        """Build a surface sequence per organ, and sequences of the CT and of
+        the motion fields if they were written, under one browser. The color is
+        the first organ's, the heart_color the heart's in the combined
+        simulation. Returns the created nodes so a rerun can replace them."""
         spec = SIMULATIONS[simulation]
         scene = slicer.mrmlScene
         stages = result["stages"]
@@ -389,6 +397,17 @@ class MONAIPhysioSimulationLogic(ScriptedLoadableModuleLogic):
             created += [images, image_proxy]
             if slicer.app.layoutManager() is not None:
                 slicer.util.setSliceViewerLayers(background=image_proxy, fit=True)
+        if result.get("motion"):
+            motion = scene.AddNewNodeByClass("vtkMRMLSequenceNode", spec["motion"])
+            motion.SetIndexName(spec["stage"])
+            motion.SetIndexUnit("")
+            for stage, path in zip(stages, result["motion"]):
+                field = scene.AddNewNodeByClass("vtkMRMLGridTransformNode")
+                field.SetAndObserveTransformToParent(displacement_transform(path))
+                motion.SetDataNodeAtValue(field, f"{stage:g}")
+                self._discard(field)
+            browser.AddSynchronizedSequenceNodeID(motion.GetID())
+            created += [motion, browser.GetProxyNode(motion)]
         if slicer.app.layoutManager() is not None:
             slicer.util.resetThreeDViews()
         return created
@@ -643,6 +662,17 @@ class MONAIPhysioSimulationWidget(ScriptedLoadableModuleWidget):
             "the warped CTs"
         )
         self._sub_row(form, "4D-CT subfolder name", self.ct_folder, self.ct_enabled)
+        self.motion_enabled = qt.QCheckBox(
+            "Compute motion fields (how far each point of the CT moves)"
+        )
+        self.motion_enabled.checked = self._setting("motionEnabled", "false") == "true"
+        self.motion_enabled.toolTip = (
+            "Write the displacement from the CT to each frame on a 5 mm grid, into "
+            "the output folder's Motion subfolder and the USD, and load it as a "
+            "sequence of transforms: show one in the Transforms module as arrows, a "
+            "grid or contours, or move other nodes with it. The run takes longer."
+        )
+        form.addRow(self.motion_enabled)
         self.fps_label = qt.QLabel()
         form.addRow("Playback", self.fps_label)
 
@@ -852,6 +882,7 @@ class MONAIPhysioSimulationWidget(ScriptedLoadableModuleWidget):
             ("lungEnabled", self.lung_enabled.checked),
             ("usdEnabled", self.usd_enabled.checked),
             ("ctEnabled", self.ct_enabled.checked),
+            ("motionEnabled", self.motion_enabled.checked),
         ):
             settings.setValue(SETTINGS + key, "true" if value else "false")
         settings.setValue(SETTINGS + "heartSegmenter", self._heart_segmenter())
@@ -970,6 +1001,7 @@ class MONAIPhysioSimulationWidget(ScriptedLoadableModuleWidget):
                 frames, self._playback_rate(), usd_name,
                 simulation, heart_segmenter, simpleware_exe or None,
                 self.heart_color, self.cardiac_rate.value,
+                usd_dir / "Motion" if self.motion_enabled.checked else None,
             )
             self.vtp_dir = vtp_dir
             self.run_simulation = simulation
@@ -1012,7 +1044,8 @@ class MONAIPhysioSimulationWidget(ScriptedLoadableModuleWidget):
             surfaces = len(result["surfaces"]) + len(result.get("heart_surfaces") or [])
             self.helper.log.appendPlainText(
                 f"Loaded {surfaces} surfaces"
-                + (f" and {len(result['images'])} CT volumes" if result["images"] else "")
+                + (f", {len(result['images'])} CT volumes" if result["images"] else "")
+                + (f", {len(result['motion'])} motion fields" if result["motion"] else "")
                 + " as sequences."
                 + (f" USD: {result['usd']}" if result.get("usd") else "")
             )
@@ -1033,6 +1066,7 @@ class MONAIPhysioSimulationTest(ScriptedLoadableModuleTest):
         self.test_cardiac_arguments()
         self.test_combined_arguments()
         self.test_totalsegmentator_license_and_models()
+        self.test_motion_fields_load_as_transforms()
 
     def test_totalsegmentator_license_and_models(self) -> None:
         from unittest.mock import patch
@@ -1061,13 +1095,62 @@ class MONAIPhysioSimulationTest(ScriptedLoadableModuleTest):
             model.mkdir(parents=True)
             self.assertTrue(totalsegmentator_heart_model_present())
 
+    def test_motion_fields_load_as_transforms(self) -> None:
+        """The motion of each frame moves points as the file says, in step with the
+        surfaces."""
+        import numpy as np
+        import SimpleITK as sitk
+        import vtk
+
+        scene = slicer.mrmlScene
+        before = {scene.GetNthNode(i).GetID() for i in range(scene.GetNumberOfNodes())}
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                surfaces, motion = [], []
+                for frame in range(3):
+                    sphere = vtk.vtkSphereSource()
+                    writer = vtk.vtkXMLPolyDataWriter()
+                    surfaces.append(str(Path(temporary) / f"surface{frame}.vtp"))
+                    writer.SetFileName(surfaces[-1])
+                    writer.SetInputConnection(sphere.GetOutputPort())
+                    writer.Write()
+                    field = sitk.GetImageFromArray(
+                        np.full((4, 4, 4, 3), (1.0, 2.0, 3.0), np.float32) * frame,
+                        isVector=True,
+                    )
+                    field.SetSpacing((5.0, 5.0, 5.0))
+                    motion.append(str(Path(temporary) / f"motion{frame}.mha"))
+                    sitk.WriteImage(field, motion[-1])
+                created = MONAIPhysioSimulationLogic().load_results({
+                    "stages": [0.0, 0.25, 0.5], "frames_per_second": 4.0,
+                    "surfaces": surfaces, "images": [], "motion": motion,
+                }, simulation="cardiac")
+            browser, field = created[0], created[-1]
+            self.assertEqual(field.GetName(), "Heart motion")
+            self.assertTrue(field.IsA("vtkMRMLGridTransformNode"))
+            for frame in (2, 1):
+                browser.SetSelectedItemNumber(frame)
+                to_world = vtk.vtkGeneralTransform()
+                field.GetTransformToWorld(to_world)
+                moved = np.array(to_world.TransformPoint(-5.0, -5.0, 5.0))
+                # The file is in LPS and the scene in RAS.
+                np.testing.assert_allclose(
+                    moved - (-5.0, -5.0, 5.0), np.array([-1.0, -2.0, 3.0]) * frame,
+                    atol=1e-5,
+                )
+        finally:
+            added = [scene.GetNthNode(i) for i in range(scene.GetNumberOfNodes())]
+            for node in added:
+                if node.GetID() not in before and scene.IsNodePresent(node):
+                    scene.RemoveNode(node)
+
     def test_arguments(self) -> None:
         logic = MONAIPhysioSimulationLogic
         minimal = logic.worker_arguments(
             Path("ct.nrrd"), "CT", Path("w"), Path("vtp")
         )
         self.assertTrue(Path(minimal[1]).is_file())
-        for flag in ("--ct-dir", "--usd-dir", "--segmenter"):
+        for flag in ("--ct-dir", "--motion-dir", "--usd-dir", "--segmenter"):
             self.assertNotIn(flag, minimal)
         vtp, ct, usd = logic.output_directories(Path("out"))
         self.assertEqual((vtp, ct, usd), (Path("out/VTP"), Path("out/CT"), Path("out")))
@@ -1086,9 +1169,9 @@ class MONAIPhysioSimulationTest(ScriptedLoadableModuleTest):
                 logic.usd_file_name(bad, "x")
         full = logic.worker_arguments(
             Path("ct.nrrd"), "CT", Path("w"), vtp, ct, usd, "anatomy",
-            (0.5, 0.5, 0.5),
+            (0.5, 0.5, 0.5), motion_dir=Path("Motion"),
         )
-        for flag in ("--ct-dir", "--usd-dir", "--usd-colors"):
+        for flag in ("--ct-dir", "--motion-dir", "--usd-dir", "--usd-colors"):
             self.assertIn(flag, full)
         self.assertEqual(full[full.index("--usd-colors") + 1], "anatomy")
 

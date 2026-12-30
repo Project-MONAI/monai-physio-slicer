@@ -14,7 +14,19 @@ import slicer
 import vtk
 from slicer.ScriptedLoadableModule import ScriptedLoadableModuleLogic
 
+from MONAIPhysioLib.fields import (
+    DRAWN_FROM,
+    REDRAW,
+    SAMPLED_FROM,
+    capture_field,
+    capture_tetrahedra,
+    capture_transform_display,
+    drawing_name,
+    has_field,
+    shown_displays,
+)
 from MONAIPhysioLib.snapshot import (
+    NothingDrawnError,
     capture_model,
     capture_segment,
     capture_volume,
@@ -54,18 +66,67 @@ class MONAIPhysioLogic(ScriptedLoadableModuleLogic):
 
     @staticmethod
     def visible_models() -> list[Any]:
-        """Visible, non-hidden model nodes with a surface to export."""
-        models = []
-        for model in slicer.util.getNodesByClass("vtkMRMLModelNode"):
-            if (
-                model.GetHideFromEditors()
-                or not _visible_in_3d(model)
-                or model.GetPolyData() is None
-                or not model.GetPolyData().GetNumberOfPoints()
-            ):
-                continue
-            models.append(model)
-        return models
+        """Visible, non-hidden model nodes with something to export, now or, for
+        those that a sequence changes, in some of its frames."""
+
+        def changes(model: Any) -> bool:
+            try:
+                return MONAIPhysioLogic.sequence_browser(model) is not None
+            except ValueError:
+                return True
+
+        return [
+            model for model in slicer.util.getNodesByClass("vtkMRMLModelNode")
+            if not model.GetHideFromEditors()
+            and _visible_in_3d(model)
+            and model.GetMesh() is not None
+            and (model.GetMesh().GetNumberOfPoints() or changes(model))
+        ]
+
+    @staticmethod
+    def states(node: Any, all_frames: bool = True) -> list[Any]:
+        """A node as it is and, for all frames, as the items of the sequence that
+        changes it."""
+        if not all_frames:
+            return [node]
+        try:
+            browser = MONAIPhysioLogic.sequence_browser(node)
+        except ValueError:
+            browser = None
+        sequence = browser.GetSequenceNode(node) if browser is not None else None
+        count = sequence.GetNumberOfDataNodes() if sequence is not None else 0
+        return [node, *(sequence.GetNthDataNode(index) for index in range(count))]
+
+    @staticmethod
+    def writes_field(model: Any, all_frames: bool = True) -> bool:
+        """Whether the field of a tetrahedral model can be captured, in all frames or
+        as it is."""
+        parents, parent = [], model.GetParentTransformNode()
+        while parent is not None:
+            parents.append(parent)
+            parent = parent.GetParentTransformNode()
+        if all_frames:
+            try:
+                MONAIPhysioLogic.sequence_browser(model)
+            except ValueError:
+                return False
+        states = partial(MONAIPhysioLogic.states, all_frames=all_frames)
+        return all(has_field(state) for state in states(model)) and all(
+            state.IsLinear() for parent in parents for state in states(parent)
+        )
+
+    @staticmethod
+    def nonlinear_transforms() -> list[Any]:
+        """The transforms that are fields of vectors, shown or not, now or in some
+        frames of a sequence."""
+        return [
+            transform
+            for transform in slicer.util.getNodesByClass("vtkMRMLTransformNode")
+            if not transform.GetHideFromEditors()
+            and not all(
+                state.IsLinear() for state in MONAIPhysioLogic.states(transform)
+            )
+        ]
 
     @staticmethod
     def visible_segments() -> list[tuple[Any, str]]:
@@ -140,6 +201,7 @@ class MONAIPhysioLogic(ScriptedLoadableModuleLogic):
             changing += [
                 node.GetNthDisplayNode(i) for i in range(node.GetNumberOfDisplayNodes())
             ]
+        changing.append(node.GetNodeReference(DRAWN_FROM))
         while node is not None:
             changing.append(node)
             node = node.GetParentTransformNode()
@@ -173,7 +235,9 @@ class MONAIPhysioLogic(ScriptedLoadableModuleLogic):
 
     def capture(self, model: Any, directory: Path) -> Path:
         """Capture one model's geometry and supported appearance without edits."""
-        return capture_model(model, directory)
+        return capture_model(
+            model, directory, model.GetNodeReference(DRAWN_FROM) is not None
+        )
 
     def capture_objects(
         self, objects: list[tuple[str, Any, Callable[[Path], Path]]],
@@ -186,8 +250,12 @@ class MONAIPhysioLogic(ScriptedLoadableModuleLogic):
         captured as Slicer shows it, also when only a transform above it moves;
         the browser then returns to its item. Items of the sequences, and edits
         of the shown item that its sequence does not save, are kept. Frames
-        follow each other at the browser's playback rate. Returns the snapshots,
-        and why objects were left out.
+        follow each other at the browser's playback rate. An object is hidden in
+        the frames in which it shows nothing. Returns the snapshots, and why
+        objects were left out.
+
+        Slicer must not handle its events meanwhile: a browser that plays would go
+        on to another item, and AutoRun could start a second export.
         """
         browsers: dict[str, Any] = {}
         groups: dict[str, list[int]] = {}
@@ -201,7 +269,9 @@ class MONAIPhysioLogic(ScriptedLoadableModuleLogic):
             key = browser.GetID() if browser is not None else ""
             browsers[key] = browser
             groups.setdefault(key, []).append(index)
-        frames: dict[int, dict[int, Path]] = {i: {} for i in range(len(objects))}
+        frames: dict[int, dict[int, Optional[Path]]] = {
+            i: {} for i in range(len(objects))
+        }
 
         def capture_group(indices: list[int], frame: int) -> None:
             for index in indices:
@@ -212,6 +282,8 @@ class MONAIPhysioLogic(ScriptedLoadableModuleLogic):
                     frames[index][frame] = capture(
                         directory / f"object{index}" / f"frame{frame}"
                     )
+                except NothingDrawnError:
+                    frames[index][frame] = None
                 except Exception as exc:
                     problems[index] = f"Skipped '{name}': {exc}"
 
@@ -258,6 +330,9 @@ class MONAIPhysioLogic(ScriptedLoadableModuleLogic):
                         browser.SetSelectedItemNumber(frame)
                         for look, copy in looks:
                             look.CopyContent(copy, True)
+                        for index in indices:
+                            if objects[index][1].GetNodeReference(DRAWN_FROM):
+                                objects[index][1].InvokeEvent(REDRAW)
                         if step == 0 or frame != shown:
                             capture_group(indices, frame)
                 finally:
@@ -267,9 +342,16 @@ class MONAIPhysioLogic(ScriptedLoadableModuleLogic):
                             sequence.RemoveDataNodeAtValue(value)
                     for node, copy in edited + looks:
                         node.CopyContent(copy, True)
+                    # Now, since AutoRun would take a later change for new input.
+                    for model in slicer.util.getNodesByClass("vtkMRMLModelNode"):
+                        if model.GetNodeReference(DRAWN_FROM):
+                            model.InvokeEvent(REDRAW)
                 rate = browser.GetPlaybackRateFps()
                 for index in indices:
                     times[index] = [frame / rate for frame in range(count)]
+        for index, paths in frames.items():
+            if index not in problems and not any(paths.values()):
+                problems[index] = f"Skipped '{objects[index][0]}': it shows nothing."
         snapshots = [
             join_frames([paths[frame] for frame in sorted(paths)], times[index])
             if index in times else paths[0]
@@ -348,6 +430,9 @@ class MONAIPhysioHelper:
         # "surface", or "tetrahedra"/"hexahedra" of resolution millimeters.
         self.mesh_type = "surface"
         self.resolution = 2.0
+        # Whether velocity and displacement fields are written as fields, or as
+        # what Slicer draws of them.
+        self.write_fields = True
         # Whether setup also installs the aortic flow's packages.
         self.flow_setup = False
         # Whether setup also installs the USD viewer's packages and prepares it.
@@ -550,15 +635,18 @@ class MONAIPhysioHelper:
         An existing output file is replaced. quiet logs problems instead of
         raising a dialog, for unattended auto-updates.
         """
-        if self.process is not None:
+        # The wait cursor below lets Slicer handle a second click, or AutoRun.
+        if self.process is not None or self.work is not None:
             return
         try:
             python = python_slicer()
-            objects = self._chosen_objects()
-            self.log.clear()
-            self.work = tempfile.TemporaryDirectory(prefix="slicer-monai-physio-")
             # Volume meshes of different frames would share no topology.
             all_frames = self.all_frames.checked and self.mesh_type == "surface"
+            objects = self._chosen_objects(all_frames)
+            self.log.clear()
+            self.work = tempfile.TemporaryDirectory(
+                prefix="slicer-monai-physio-", ignore_cleanup_errors=True
+            )
             if self.all_frames.checked and not all_frames:
                 self.log.appendPlainText(
                     "With tetrahedra or hexahedra, only the shown frame of the "
@@ -590,18 +678,54 @@ class MONAIPhysioHelper:
                 slicer.util.errorDisplay(str(exc))
             self._notify(False)
 
-    def _chosen_objects(self) -> list[tuple[str, Any, Callable[[Path], Path]]]:
+    def _chosen_objects(
+        self, all_frames: bool
+    ) -> list[tuple[str, Any, Callable[[Path], Path]]]:
         """The objects to convert, for MONAIPhysioLogic.capture_objects()."""
         logic = self.logic
-        if not self.export_all.checked:
-            model = self.model.currentNode()
-            if model is None:
+        if self.export_all.checked:
+            models = logic.visible_models()
+            transforms = logic.nonlinear_transforms()
+        else:
+            if self.model.currentNode() is None:
                 raise ValueError("Select a model to convert.")
-            return [(model.GetName(), model, partial(logic.capture, model))]
-        objects: list[tuple[str, Any, Callable[[Path], Path]]] = [
-            (model.GetName(), model, partial(logic.capture, model))
-            for model in logic.visible_models()
-        ]
+            models, transforms = [self.model.currentNode()], []
+        objects: list[tuple[str, Any, Callable[[Path], Path]]] = []
+        if self.write_fields:
+            objects += [
+                (
+                    f"{model.GetName()} (field)", model,
+                    partial(capture_tetrahedra, model),
+                )
+                for model in models
+                if any(has_field(state) for state in logic.states(model, all_frames))
+            ]
+            # What was resampled from a field that is written would repeat it.
+            sources = [m for m in models if logic.writes_field(m, all_frames)]
+            objects += [
+                (
+                    f"{transform.GetName()} (field)", transform,
+                    partial(capture_field, transform),
+                )
+                for transform in transforms
+                if transform.GetNodeReference(SAMPLED_FROM) not in sources
+            ]
+            if self.export_all.checked:
+                # The viewer draws the fields itself.
+                models = [m for m in models if m.GetNodeReference(DRAWN_FROM) is None]
+        else:
+            objects += [
+                (
+                    drawing_name(transform, display), transform,
+                    partial(capture_transform_display, transform, display),
+                )
+                for transform in transforms for display in shown_displays(transform)
+            ]
+        objects = [
+            (model.GetName(), model, partial(logic.capture, model)) for model in models
+        ] + objects
+        if not self.export_all.checked:
+            return objects
         objects += [
             (
                 node.GetSegmentation().GetSegment(segment_id).GetName(), node,

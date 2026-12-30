@@ -69,6 +69,7 @@ class RespiratorySimulationWorkerTests(unittest.TestCase):
             run.assert_called_once_with(
                 Path("ct.nrrd"), "CT", Path(tmp), vtp, None, None, "slicer",
                 worker.SLICER_LUNG_COLOR, 10, 12.0, None, phase="predict",
+                motion_dir=None,
             )
             # The fit runs first, in a child process given the same arguments.
             fit.assert_called_once()
@@ -87,12 +88,13 @@ class RespiratorySimulationWorkerTests(unittest.TestCase):
                     "--vtp-dir", str(vtp), "--ct-dir", "ct", "--usd-dir", "usd",
                     "--usd-colors", "anatomy", "--slicer-color", "0.1", "0.2", "0.3",
                     "--frames", "20", "--cycles-per-minute", "15",
-                    "--usd-name", "Breathing.usdc",
+                    "--usd-name", "Breathing.usdc", "--motion-dir", "motion",
                 ])
             self.assertFalse((vtp / "result.json").exists())
             run.assert_called_once_with(
                 Path("ct.nrrd"), "Chest", Path(tmp), vtp, Path("ct"), Path("usd"),
                 "anatomy", (0.1, 0.2, 0.3), 20, 15.0, "Breathing.usdc", phase="predict",
+                motion_dir=Path("motion"),
             )
 
     def test_segmenter_is_nv_segment_ctmr_and_needs_cuda(self) -> None:
@@ -192,7 +194,7 @@ class RespiratorySimulationWorkerTests(unittest.TestCase):
         gpu.assert_not_called()
         fit.assert_not_called()
         watch.assert_called_once()
-        self.assertEqual(run.call_args.kwargs, {"phase": "fit"})
+        self.assertEqual(run.call_args.kwargs["phase"], "fit")
 
     def test_child_process_failure_is_reported(self) -> None:
         with patch("subprocess.call", return_value=3) as call:
@@ -522,8 +524,55 @@ class RespiratoryPredictionTests(unittest.TestCase):
         self.assertFalse(movement.shared_fade_boundary)
         self.assertEqual(shared.call_count, 0)
         self.assertEqual(result["images"], [])
+        self.assertEqual(result["motion"], [])
         self.assertEqual(len(result["surfaces"]), 2)
         self.assertIsNone(result["usd"])
+
+    def test_motion_fields_follow_the_lung_and_are_added_to_the_usd(self) -> None:
+        import itk
+        import numpy as np
+        from monai_physio.usd_schema import read_attributes
+        from pxr import Usd, UsdGeom
+
+        motion_dir = Path(self.tmp.name) / "motion"
+        # The CT is not warped, but the fields need its grid and the organ mask.
+        result, _, shared = self.predict(motion_dir=motion_dir, usd_dir=self.usd)
+        self.assertEqual(result["images"], [])
+        self.assertEqual(
+            [Path(f).name for f in result["motion"]],
+            ["Chest_s000_motion.mha", "Chest_s050_motion.mha"],
+        )
+        self.assertEqual(shared.call_count, 1)
+        self.assertEqual(shared.call_args[1]["direction"], "forward")
+
+        still, grown = (itk.imread(f) for f in result["motion"])
+        for field in (still, grown):
+            # The CT's own spacing is that of the motion fields.
+            stub.assert_same_grid(self, field, stub.ct_image())
+        self.assertFalse(np.any(itk.array_from_image(still)))
+        vectors = itk.array_from_image(grown)
+        self.assertEqual(vectors.dtype, np.float32)
+        offsets = stub.image_points(grown) - np.asarray(stub.CENTRE)
+        distance = np.linalg.norm(offsets, axis=-1)
+        surface = np.abs(distance - stub.RADIUS) < 3.0
+        outward = np.sum(vectors[surface] * offsets[surface], axis=1) / distance[surface]
+        # The surface moves out by 2.5 mm, less where the smoothing blunts it.
+        self.assertGreater(outward.min(), 0.5)
+        self.assertLess(outward.max(), 2.6)
+        # Beyond the shared boundary there is no motion at all.
+        self.assertFalse(np.any(vectors[distance > 2 * stub.RADIUS]))
+
+        stage = Usd.Stage.Open(result["usd"])
+        prim = stage.GetPrimAtPath(f"/World/Fields/{worker.MOTION_NAME}")
+        self.assertEqual(
+            read_attributes(prim, "PhysioFlowDisplayAPI")["mode"], "none"
+        )
+        primvar = UsdGeom.PrimvarsAPI(prim).GetPrimvar("physio:displacement_m")
+        self.assertEqual(primvar.GetTimeSamples(), [0.0, 1.0])
+        x, y, z = 1e-3 * vectors.reshape(-1, 3).T
+        np.testing.assert_allclose(
+            np.asarray(primvar.Get(1.0)), np.stack([x, z, -y], axis=1), atol=1e-7
+        )
 
 
 if __name__ == "__main__":
