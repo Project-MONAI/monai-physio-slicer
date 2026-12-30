@@ -35,6 +35,7 @@ from MONAIPhysioLib.snapshot import (
 from MONAIPhysioLib.runtime import (
     ensure_native_dependencies,
     installed_torch,
+    kill_worker,
     monai_physio_problem,
     python_slicer,
     torch_choices,
@@ -367,6 +368,7 @@ class MONAIPhysioLogic(ScriptedLoadableModuleLogic):
         colors: str = "slicer",
         mesh_type: str = "surface",
         resolution: float = 2.0,
+        staging: Optional[Path] = None,
     ) -> list[str]:
         """Return argv for the bundled worker, usable from source or install."""
         worker = Path(__file__).resolve().parent / "export_worker.py"
@@ -383,6 +385,8 @@ class MONAIPhysioLogic(ScriptedLoadableModuleLogic):
             arguments.extend(
                 ["--mesh", mesh_type, "--resolution", f"{resolution:.6g}"]
             )
+        if staging is not None:
+            arguments.extend(["--staging", str(staging)])
         return arguments
 
 
@@ -423,6 +427,8 @@ class MONAIPhysioHelper:
         self.logic = MONAIPhysioLogic()
         self.process: Optional[Any] = None
         self.work: Optional[tempfile.TemporaryDirectory[str]] = None
+        # Beside the USD file, for the unfinished one.
+        self.staging: Optional[tempfile.TemporaryDirectory[str]] = None
         self.action_buttons: list[Any] = []
         self.on_finished: Optional[Any] = None
         # "slicer" display colors or "anatomy" MONAI-Physio materials.
@@ -665,11 +671,21 @@ class MONAIPhysioHelper:
                 "approximated by USD Preview Surface. Geometry and world "
                 "placement are preserved; transforms are baked."
             )
+            # A worker that is killed leaves its files: they go in folders that
+            # _release() deletes. If output is a link, the file that it links to is
+            # replaced, from a folder on the same file system.
+            folder = output.resolve().parent
+            folder.mkdir(parents=True, exist_ok=True)
+            self.staging = tempfile.TemporaryDirectory(
+                prefix="slicer-usd-", dir=folder, ignore_cleanup_errors=True
+            )
             arguments = self.logic.worker_arguments(
                 snapshots, output, True, self.colors,
-                self.mesh_type, self.resolution,
+                self.mesh_type, self.resolution, Path(self.staging.name),
             )
-            self.start_worker(python, arguments)
+            self.start_worker(
+                python, arguments, extra_environment={"TMPDIR": self.work.name}
+            )
         except Exception as exc:
             self._release()
             if quiet:
@@ -867,12 +883,15 @@ class MONAIPhysioHelper:
     def cancel(self) -> None:
         """Stop the running worker; finished/on_finished still fire."""
         if self.process is not None:
-            self.process.kill()
+            kill_worker(self.process)
 
     def _release(self) -> None:
         if self.process is not None:
             self.process.deleteLater()
             self.process = None
+        if self.staging is not None:
+            self.staging.cleanup()
+            self.staging = None
         if self.work is not None:
             self.work.cleanup()
             self.work = None
@@ -884,6 +903,6 @@ class MONAIPhysioHelper:
         self._notify_timer.stop()
         process = self.process
         if process is not None:
-            process.kill()
+            kill_worker(process)
             process.waitForFinished(3000)
         self._release()

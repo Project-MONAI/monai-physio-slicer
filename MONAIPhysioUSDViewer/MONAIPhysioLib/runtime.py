@@ -253,6 +253,48 @@ def python_slicer() -> Path:
     )
 
 
+def kill_worker(process: Any) -> None:
+    """Kill a worker's QProcess and every process below it.
+
+    PythonSlicer is a launcher: the Python that does the work is a child
+    process, which outlives it, and may have started processes of its own.
+    """
+    try:
+        import psutil  # Installed with MONAI-Physio, unless its setup was interrupted.
+    except ImportError:
+        process.kill()
+        return
+
+    def suspend(parent: Any) -> list[Any]:
+        """Suspend a process and those below it, and return those below it.
+
+        A suspended process cannot start another one that would be missed.
+        """
+        try:
+            parent.suspend()
+            children = parent.children()
+        except psutil.Error:  # It has just ended.
+            return []
+        return children + [p for child in children for p in suspend(child)]
+
+    below = []
+    pid = process.processId()
+    if pid:  # 0 while none runs; to psutil that is a process of the system
+        try:
+            below = suspend(psutil.Process(pid))
+        except psutil.Error:
+            pass
+    # The launcher first: it would pass on the exit code of its child.
+    process.kill()
+    for child in below:
+        try:
+            child.kill()
+        except psutil.Error:
+            pass
+    # Windows cannot delete the worker's files before the processes are gone.
+    psutil.wait_procs(below, timeout=3)
+
+
 def bundled_constraints() -> list[str]:
     """Constrain existing numerical packages; refuse ambiguous VTK installs.
 

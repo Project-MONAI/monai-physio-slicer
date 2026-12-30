@@ -18,7 +18,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import vtk
 
@@ -286,6 +286,28 @@ class UsdRoundTripTests(unittest.TestCase):
         self.assertEqual(mesh.GetPrim().GetDisplayName(), "Left ventricle / test")
         with self.assertRaises(FileExistsError):
             worker.export_snapshot(self.path / "snapshot.json", output)
+
+    def test_unfinished_file_is_in_the_staging_folder(self) -> None:
+        self.capture()
+        staging = self.path / "staging"
+        staging.mkdir()
+        used = []
+
+        def stop(snapshots: Any, temporary: Path, *_: Any) -> None:
+            used.append(temporary)
+            raise KeyboardInterrupt
+
+        arguments = [str(self.path / "out.usdc"), str(self.path / "snapshot.json")]
+        with patch.object(worker, "_convert", stop):
+            for more, folder in ([], self.path), (["--staging", str(staging)], staging):
+                with self.assertRaises(KeyboardInterrupt), redirect_stdout(io.StringIO()):
+                    worker.main([*arguments, *more])
+                self.assertTrue(used.pop().parent.parent.samefile(folder))
+        self.assertEqual(list(staging.iterdir()), [])
+        with redirect_stdout(io.StringIO()):
+            worker.main([*arguments, "--staging", str(staging)])
+        self.assertTrue((self.path / "out.usdc").is_file())
+        self.assertEqual(list(staging.iterdir()), [])
 
     def test_anatomy_materials(self) -> None:
         from pxr import Usd, UsdGeom, UsdShade

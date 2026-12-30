@@ -5,7 +5,7 @@ Run with Slicer's PythonSlicer or an external MONAI-Physio Python::
 
     python export_worker.py model.usdc snapshot.json [snapshot.json ...]
         [--colors slicer|anatomy] [--mesh surface|tetrahedra|hexahedra]
-        [--resolution MM]
+        [--resolution MM] [--staging FOLDER]
 """
 
 from __future__ import annotations
@@ -947,7 +947,7 @@ def _place(temporary: Path, output: Path, overwrite: bool) -> None:
 def export_snapshots(
     snapshots: list[Path], output: Path, overwrite: bool = False,
     colors: str = "slicer", mesh_type: str = "surface",
-    resolution: float = DEFAULT_RESOLUTION_MM,
+    resolution: float = DEFAULT_RESOLUTION_MM, staging: Optional[Path] = None,
 ) -> Path:
     """Export one or more snapshots to a single USD, atomically replacing only
     when authorized. Surfaces become sibling meshes under /World/SlicerModel,
@@ -955,7 +955,9 @@ def export_snapshots(
 
     colors is "slicer" (each model's Slicer display color via USD Preview
     Surface) or "anatomy" (MONAI-Physio's anatomy material for its name).
-    mesh_type is "surface", or "tetrahedra" or "hexahedra" of resolution mm."""
+    mesh_type is "surface", or "tetrahedra" or "hexahedra" of resolution mm.
+    The file is written in a folder in staging, on the same file system as output
+    and by default beside it, which is removed unless the process is killed."""
     if colors not in COLOR_MODES:
         raise ValueError(f"colors must be one of {COLOR_MODES}.")
     if mesh_type not in MESH_TYPES:
@@ -970,7 +972,9 @@ def export_snapshots(
         raise FileExistsError(f"Output already exists: {output}")
     output = output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="slicer-usd-", dir=output.parent) as work:
+    with tempfile.TemporaryDirectory(
+        prefix="slicer-usd-", dir=staging or output.parent
+    ) as work:
         temporary = Path(work) / output.name
         volumes, fields, surfaces = [], [], []
         for snapshot in snapshots:
@@ -1007,6 +1011,9 @@ def main(argv: Optional[list[str]] = None) -> None:
     parser.add_argument("--mesh", choices=MESH_TYPES, default="surface")
     parser.add_argument("--resolution", type=float, default=DEFAULT_RESOLUTION_MM,
                         help="Element size in mm for tetrahedra or hexahedra")
+    parser.add_argument("--staging", type=Path,
+                        help="Existing folder for the unfinished file, on the file "
+                        "system of the output (default: the folder of the output)")
     args = parser.parse_args(argv)
     if sys.platform == "win32":
         # ITK opens files with the C library, which takes their names to be in the
@@ -1015,7 +1022,7 @@ def main(argv: Optional[list[str]] = None) -> None:
     progress(5, "Loading MONAI-Physio")
     output = export_snapshots(
         args.snapshots, args.output, args.overwrite, args.colors,
-        args.mesh, args.resolution,
+        args.mesh, args.resolution, args.staging,
     )
     print(f"USD saved: {output}", flush=True)
     progress(100, "Done")
