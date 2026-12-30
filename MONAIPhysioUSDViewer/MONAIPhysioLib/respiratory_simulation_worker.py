@@ -240,8 +240,9 @@ def fit_in_child_process(script: Path, argv: list[str]) -> None:
 def exit_with_parent() -> None:
     """End this process when the process that started it ends.
 
-    Cancel in the Slicer module kills the worker it started, which does not
-    end that worker's own child process: the child watches its parent instead.
+    Cancel in the Slicer module kills a worker and its child processes. When
+    the worker ends in another way, such as a crash, its child would go on: it
+    watches its parent instead.
     """
     import threading
     import time

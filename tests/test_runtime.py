@@ -4,12 +4,14 @@
 import contextlib
 import importlib.util
 import os
+import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 from unittest.mock import patch
 
 import numpy as np
@@ -372,6 +374,114 @@ class ViewerTests(unittest.TestCase):
         )
         self.assertEqual(options["env"]["FROM_SLICER"], "yes")
         self.assertEqual(options["cwd"], tempfile.gettempdir())
+
+
+@unittest.skipUnless(importlib.util.find_spec("psutil"), "needs psutil")
+class KillWorkerTests(unittest.TestCase):
+    """A worker is the child of a launcher, and can have children of its own."""
+
+    # Each process starts the next one, says so, and waits.
+    CHAIN = (
+        "import subprocess, sys, time\n"
+        "depth = int(sys.argv[1])\n"
+        "if depth:\n"
+        "    subprocess.Popen([sys.executable, '-c', sys.argv[2], str(depth - 1),\n"
+        "                      sys.argv[2]])\n"
+        "else:\n"
+        "    print('ready', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+
+    @staticmethod
+    def runs(process: Any) -> bool:
+        """Whether it runs; an ended one can remain as a zombie."""
+        return process.is_running() and process.status() != "zombie"
+
+    def test_the_processes_below_the_launcher_end_too(self) -> None:
+        import psutil
+
+        launcher = subprocess.Popen(
+            [sys.executable, "-c", self.CHAIN, "2", self.CHAIN],
+            stdout=subprocess.PIPE,
+        )
+        self.addCleanup(launcher.stdout.close)
+        self.addCleanup(launcher.wait)
+        self.addCleanup(launcher.kill)
+        self.assertEqual(launcher.stdout.readline().strip(), b"ready")
+        below = psutil.Process(launcher.pid).children(recursive=True)
+        self.assertGreaterEqual(len(below), 2)
+        for process in below:
+            self.addCleanup(lambda p=process: p.is_running() and p.kill())
+        runtime.kill_worker(
+            types.SimpleNamespace(processId=lambda: launcher.pid, kill=launcher.kill)
+        )
+        self.assertNotEqual(launcher.wait(timeout=10), 0)
+        self.assertEqual([p for p in below if self.runs(p)], [])
+
+    def test_no_process_is_started_while_they_are_listed(self) -> None:
+        import psutil
+
+        # Starts a process when it is told to.
+        launcher = subprocess.Popen(
+            [sys.executable, "-c",
+             "import subprocess, sys, time\n"
+             "print('ready', flush=True)\n"
+             "sys.stdin.readline()\n"
+             "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'])\n"
+             "time.sleep(60)\n"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        )
+        for cleanup in (
+            launcher.stdin.close, launcher.stdout.close, launcher.wait, launcher.kill
+        ):
+            self.addCleanup(cleanup)
+        self.assertEqual(launcher.stdout.readline().strip(), b"ready")
+        list_children = psutil.Process.children
+        top = psutil.Process(launcher.pid)
+        started = []
+
+        def children(process: psutil.Process, *args, **kwargs) -> list:
+            """List them, and then let the launcher start one more, if it can."""
+            found = list_children(process, *args, **kwargs)
+            if process == top:
+                before = list_children(top, recursive=True)
+                launcher.stdin.write(b"\n")
+                launcher.stdin.flush()
+                end = time.monotonic() + 1
+                while not started and time.monotonic() < end:
+                    time.sleep(0.05)
+                    started.extend(set(list_children(top, recursive=True)) - set(before))
+            return found
+
+        with patch.object(psutil.Process, "children", children):
+            runtime.kill_worker(types.SimpleNamespace(
+                processId=lambda: launcher.pid, kill=launcher.kill
+            ))
+        left = [p for p in started if self.runs(p)]
+        for process in left:
+            process.kill()
+        self.assertEqual(left, [])
+
+    def test_the_launcher_is_killed_without_psutil(self) -> None:
+        killed = []
+        with patch.dict(sys.modules, {"psutil": None}):
+            runtime.kill_worker(types.SimpleNamespace(kill=lambda: killed.append(1)))
+        self.assertEqual(killed, [1])
+
+    def test_nothing_else_is_killed_when_no_process_runs(self) -> None:
+        import psutil
+
+        killed = []
+        with patch.object(psutil.Process, "kill", lambda p: killed.append(p)):
+            runtime.kill_worker(
+                types.SimpleNamespace(processId=lambda: 0, kill=lambda: None)
+            )
+            ended = subprocess.Popen([sys.executable, "-c", ""])
+            ended.wait()
+            runtime.kill_worker(
+                types.SimpleNamespace(processId=lambda: ended.pid, kill=lambda: None)
+            )
+        self.assertEqual(killed, [])
 
 
 class TorchChoiceTests(unittest.TestCase):

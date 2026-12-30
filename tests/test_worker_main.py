@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib.util
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -48,6 +49,32 @@ class WorkerMainTests(unittest.TestCase):
         result = run_worker("import atexit; atexit.register(print, 'hook ran')")
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout, "hook ran\n")
+
+    def test_exits_at_once_when_nothing_reads_its_output(self) -> None:
+        # A thread that goes on would keep an interpreter that exits normally.
+        script = (
+            "import atexit, sys, threading, time\n"
+            f"sys.path.insert(0, {str(LIBRARY)!r})\n"
+            "from worker_main import run_worker\n"
+            "def main():\n"
+            "    atexit.register(open(sys.argv[1], 'w').write, 'hook ran')\n"
+            "    threading.Thread(target=time.sleep, args=(60,)).start()\n"
+            "    sys.stdin.read()\n"
+            "    print('nobody reads this', flush=True)\n"
+            "run_worker(main)\n"
+        )
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        hook = Path(folder.name) / "hook.txt"
+        process = subprocess.Popen(
+            [sys.executable, "-c", script, str(hook)], stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        self.addCleanup(process.kill)
+        process.stdout.close()  # as when Slicer is gone
+        process.stdin.close()  # lets main go on
+        self.assertEqual(process.wait(timeout=30), 1)
+        self.assertEqual(hook.read_text(), "hook ran")
 
     @unittest.skipUnless(importlib.util.find_spec("joblib"), "needs joblib")
     def test_joblib_workers_and_folders_are_cleaned_up(self) -> None:

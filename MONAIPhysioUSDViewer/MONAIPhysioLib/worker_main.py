@@ -34,6 +34,14 @@ def stop_joblib_workers() -> None:
         executor.shutdown(wait=True)
 
 
+def print_error() -> None:
+    """Print the traceback, which raises an error itself once Slicer is gone."""
+    try:
+        traceback.print_exc()
+    except OSError:
+        pass
+
+
 def run_worker(main: Callable[[], None]) -> None:
     """Run main, print any error, and exit without interpreter teardown.
 
@@ -51,22 +59,27 @@ def run_worker(main: Callable[[], None]) -> None:
     with the 3D aortic flow step, which leaves one VTK array alive). So VTK
     is told to print the report instead (LEAK_REPORT_TO_OUTPUT), in this
     process and those it starts.
+
+    Once Slicer is gone, nothing reads the worker's output, and printing raises
+    an error, also in this function. The rest is still done.
     """
     os.environ.setdefault(LEAK_REPORT_TO_OUTPUT, "1")
     code = 0
     try:
-        main()
-    except SystemExit as error:  # argparse usage errors and --help
-        code = error.code if isinstance(error.code, int) else int(bool(error.code))
-    except BaseException:  # noqa: BLE001 - every failure is reported, then exit 1
-        traceback.print_exc()
-        code = 1
-    try:
-        stop_joblib_workers()
-    except Exception:  # noqa: BLE001 - cleanup must not change the exit status
-        traceback.print_exc()
-    atexit._run_exitfuncs()  # prints, rather than raises, a hook's error
-    gc.collect()
-    sys.stdout.flush()
-    sys.stderr.flush()
-    os._exit(code)
+        try:
+            main()
+        except SystemExit as error:  # argparse usage errors and --help
+            code = error.code if isinstance(error.code, int) else int(bool(error.code))
+        except BaseException:  # noqa: BLE001 - every failure is reported, then exit 1
+            code = 1
+            print_error()
+        try:
+            stop_joblib_workers()
+        except Exception:  # noqa: BLE001 - cleanup must not change the exit status
+            print_error()
+        atexit._run_exitfuncs()  # prints, rather than raises, a hook's error
+        gc.collect()
+        sys.stdout.flush()
+        sys.stderr.flush()
+    finally:
+        os._exit(code)
