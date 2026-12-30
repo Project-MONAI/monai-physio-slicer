@@ -80,8 +80,9 @@ ELEMENT_SIZE_MM = 2.0
 FSI_SPACING_MM = 1.25
 FRAME_INTERVAL_S = 0.03
 # Format of the flow step's Slicer views (views.json); a change reruns the
-# flow step of a reused folder. 2: views.json records the root inlet.
-VIEWS_VERSION = 2
+# flow step of a reused folder. 2: views.json records the root inlet. 3: the
+# lumen of a moving wall has its displacement.
+VIEWS_VERSION = 3
 # The line a step's child process prints once the step has written all its
 # outputs, and how long the parent then waits for that process to exit. A
 # finished process has at times not exited: the 3D flow step's waited for a

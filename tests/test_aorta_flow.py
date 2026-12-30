@@ -412,6 +412,8 @@ class ViewTests(unittest.TestCase):
             # FSI: the points move by the wall displacement (1 mm in z).
             np.testing.assert_allclose(np.asarray(lumen.points), points + [0, 0, 1])
             np.testing.assert_allclose(lumen.point_data["pressure_mmhg"], 100.0)
+            np.testing.assert_allclose(lumen.point_data["displacement_m"],
+                                       np.tile([0, 0, 1e-3], (n, 1)))
             field = itk.imread(files["velocity"][0])
             spacing = np.asarray(field.GetSpacing())
             np.testing.assert_allclose(spacing, views.FIELD_SPACING_MM)

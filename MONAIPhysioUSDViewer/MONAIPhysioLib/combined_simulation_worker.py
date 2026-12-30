@@ -12,7 +12,7 @@ organs, and ``result.json`` in the VTP folder listing them. Run with
 PythonSlicer::
 
     python combined_simulation_worker.py --image CT.nrrd --name NAME
-        --weights-dir DIR --vtp-dir DIR [--ct-dir DIR]
+        --weights-dir DIR --vtp-dir DIR [--ct-dir DIR] [--motion-dir DIR]
         [--segmenter totalsegmentator-academic|simpleware|nvsegment]
         [--simpleware-exe PATH]
         [--usd-dir DIR [--usd-colors slicer|anatomy]
@@ -52,6 +52,9 @@ s, and R_p and C_s the restricted forward fields:
 The CT is resampled through the restricted inverse fields,
 C_s^-1(R_p^-1(y)), so it follows the meshes across each organ's boundary but
 not along it, where the restriction has dropped most of the sliding.
+
+The motion fields (--motion-dir) hold R_p(C_s(x)) - x of the restricted forward
+fields at the points of a regular grid, blended per frame as the meshes are.
 """
 
 from __future__ import annotations
@@ -69,13 +72,17 @@ import cardiac_simulation_worker as cardiac  # noqa: E402
 import respiratory_simulation_worker as respiratory  # noqa: E402
 from respiratory_simulation_worker import (  # noqa: E402
     PhaseProgress,
+    add_motion_to_usd,
+    binary_mask_on_grid,
     fit_in_child_process,
     frames_per_second,
     gpu_status,
+    motion_grid,
     progress,
     read_ct,
     release_memory,
     set_progress_range,
+    write_motion_field,
 )
 
 DEFAULT_FRAMES = 40
@@ -85,6 +92,8 @@ DEFAULT_BEATS_PER_MINUTE = cardiac.DEFAULT_CYCLES_PER_MINUTE
 MAX_FRAMES = 200
 USD_COLORS = respiratory.USD_COLORS
 USD_NAME_SUFFIX = "simulation"
+# Name of the motion field in the USD.
+MOTION_NAME = "Lung_and_heart_motion"
 # Cell labels of the two organs in the USD, and the prim names they give.
 LUNG_LABEL, HEART_LABEL = 1, 2
 USD_LABEL_NAMES = {LUNG_LABEL: "lung", HEART_LABEL: "heart"}
@@ -174,21 +183,6 @@ def frame_position(
         (stage + 1) % stages,
         stage_rest / frames,
     )
-
-
-def binary_mask_on_grid(mask: Any, grid: Any, transform_tools: Any) -> Any:
-    """Resample a mask onto the deformation grid as a 0/1 mask."""
-    import itk
-    import numpy as np
-
-    binary = itk.image_from_array((itk.array_view_from_image(mask) > 0).astype(np.float32))
-    binary.CopyInformation(mask)
-    on_grid = transform_tools.transform_image(
-        binary, itk.IdentityTransform[itk.D, 3].New(), grid
-    )
-    result = itk.image_from_array((itk.array_from_image(on_grid) > 0.5).astype(np.uint8))
-    result.CopyInformation(on_grid)
-    return result
 
 
 def exact_surface_points(deformed_surface: Any, reference: Any) -> Any:
@@ -401,12 +395,13 @@ def run(
     breaths_per_minute: float = DEFAULT_BREATHS_PER_MINUTE,
     beats_per_minute: float = DEFAULT_BEATS_PER_MINUTE,
     usd_name: Optional[str] = None,
+    motion_dir: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Compose the fitted rhythms into one animation and return the result listing.
 
     Needs the single workers' fit outputs in the VTP folder (``main`` runs
-    them first). Writes ``result.json`` listing the lung and heart surfaces and
-    the CT of each frame.
+    them first). Writes ``result.json`` listing the lung and heart surfaces, the
+    CT and the motion field of each frame.
     """
     import itk
     import numpy as np
@@ -423,7 +418,7 @@ def run(
     fps = frames_per_second(frames, breaths_per_minute)
     log_level = logging.INFO
     logging.basicConfig(level=log_level, stream=sys.stdout)
-    for directory in (vtp_dir, ct_dir, usd_dir):
+    for directory in (vtp_dir, ct_dir, usd_dir, motion_dir):
         if directory is not None:
             directory.mkdir(parents=True, exist_ok=True)
     lung_model_dir = weights_dir / respiratory.WEIGHTS_SUBFOLDER
@@ -468,6 +463,10 @@ def run(
     heart_mesh = pv.read(str(heart_mesh_file))
     n_lung_points = lung_mesh.n_points
     lung_reference = np.asarray(lung_mesh.points, dtype=np.float32)
+    # Both motions also push the points of the motion field, if it is wanted.
+    field_grid, field_points = (
+        motion_grid(patient_image) if motion_dir is not None else (None, None)
+    )
     # The heartbeat first, at the reference frame where its fields are
     # defined: the heart's exact surface at every stage, and the fitted lung
     # points pushed by it, C_s(x).
@@ -475,15 +474,18 @@ def run(
         heart_model_dir, heart_coefficients_file, heart_mesh_file, CARDIAC_STAGES,
         CARDIAC_SIGMA_MM, heart_interior, grid, with_ct,
         "cardiac", phases, PREDICT_START, 68, log_level,
-        CARDIAC_NORMAL_FADE_RATIO, [lung_reference],
+        CARDIAC_NORMAL_FADE_RATIO,
+        [lung_reference] if field_points is None else [lung_reference, field_points],
     )
     # Then the breath on top: the lungs' exact surface at every phase, and
-    # every stage's heart surface pushed by it, R_p(x + u_C,s(x)).
+    # every stage's heart surface pushed by it, R_p(x + u_C,s(x)), followed by
+    # every stage's points of the motion field.
     lung_surfaces, hearts_pushed, respiratory_inverse = stage_transforms(
         lung_model_dir, lung_coefficients_file, lung_mesh_file, RESPIRATORY_STAGES,
         RESPIRATORY_SIGMA_MM, lung_interior, grid, with_ct,
         "respiratory", phases, 68, 76, log_level,
-        RESPIRATORY_NORMAL_FADE_RATIO, heart_surfaces,
+        RESPIRATORY_NORMAL_FADE_RATIO,
+        [*heart_surfaces, *(points for _, *rest in lungs_pushed for points in rest)],
     )
     del heart_surfaces
     n_phases, n_stages = len(lung_surfaces), len(lungs_pushed)
@@ -496,11 +498,16 @@ def run(
     warped_points = [
         [
             np.concatenate([pushed + breath, hearts_pushed[phase][stage]])
-            for stage, (pushed,) in enumerate(lungs_pushed)
+            for stage, (pushed, *_) in enumerate(lungs_pushed)
         ]
         for phase, breath in enumerate(
             surface - lung_reference for surface in lung_surfaces
         )
+    ]
+    # The motion field at each (phase, stage), R_p(C_s(x)) - x.
+    motions = [
+        [moved - field_points for moved in pushed[n_stages:]]
+        for pushed in hearts_pushed
     ]
     del lungs_pushed, lung_surfaces, hearts_pushed
 
@@ -530,6 +537,7 @@ def run(
     lung_files: list[str] = []
     heart_files: list[str] = []
     ct_files: list[str] = []
+    motion_files: list[str] = []
     usd_frames = []
     for frame in range(frames):
         progress(
@@ -559,6 +567,11 @@ def run(
             files.append(str(file))
         if usd_dir is not None:
             usd_frames.append(pv.merge([lung_frame, heart_frame], merge_points=False))
+        if motion_dir is not None:
+            motion_files.append(write_motion_field(
+                blend(lambda p, s: motions[p][s]), field_grid,
+                motion_dir / f"{name}_f{frame:03d}_motion.mha",
+            ))
 
         if with_ct:
             assert ct_dir is not None
@@ -575,7 +588,7 @@ def run(
             ct_files.append(str(file))
             for key in [k for k in field_cache if k[0] not in (phase, next_phase)]:
                 del field_cache[key]
-    del warped_points
+    del warped_points, motions
     release_memory()
 
     usd_file = None
@@ -597,6 +610,8 @@ def run(
         )
         if usd_colors != "anatomy":
             color_heart_prims(usd_file, tuple(heart_color), frames)
+        if motion_files:
+            add_motion_to_usd(usd_file, MOTION_NAME, motion_files, fps)
 
     MONAIPhysioBase.set_progress_callback(None)
     result = {
@@ -606,6 +621,7 @@ def run(
         "surfaces": lung_files,
         "heart_surfaces": heart_files,
         "images": ct_files,
+        "motion": motion_files,
         "usd": usd_file,
     }
     (vtp_dir / "result.json").write_text(json.dumps(result), encoding="utf-8")
@@ -645,6 +661,8 @@ def main(argv: Optional[list[str]] = None) -> None:
     parser.add_argument("--weights-dir", type=Path, required=True)
     parser.add_argument("--vtp-dir", type=Path, required=True)
     parser.add_argument("--ct-dir", type=Path)
+    parser.add_argument("--motion-dir", type=Path,
+                        help="write the displacement field of each frame here")
     parser.add_argument("--usd-dir", type=Path)
     parser.add_argument("--usd-colors", choices=USD_COLORS, default="slicer")
     parser.add_argument("--usd-name",
@@ -693,7 +711,7 @@ def main(argv: Optional[list[str]] = None) -> None:
         args.image, args.name, args.weights_dir, args.vtp_dir, args.ct_dir,
         args.usd_dir, args.usd_colors, tuple(args.slicer_color),
         tuple(args.slicer_heart_color), args.frames, args.cycles_per_minute,
-        args.cardiac_cycles_per_minute, args.usd_name,
+        args.cardiac_cycles_per_minute, args.usd_name, motion_dir=args.motion_dir,
     )
 
 

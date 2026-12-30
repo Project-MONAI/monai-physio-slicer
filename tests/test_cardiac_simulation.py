@@ -37,7 +37,7 @@ class CardiacSimulationWorkerTests(unittest.TestCase):
             run.assert_called_once_with(
                 Path("ct.nrrd"), "CT", Path(tmp), vtp, None, None, "slicer",
                 worker.SLICER_HEART_COLOR, 10, 60.0, None,
-                "totalsegmentator-academic", None, phase="predict",
+                "totalsegmentator-academic", None, phase="predict", motion_dir=None,
             )
             self.assertEqual(Path(fit.call_args[0][0]).name, "cardiac_simulation_worker.py")
             with patch.object(worker, "run"), patch.object(
@@ -64,12 +64,13 @@ class CardiacSimulationWorkerTests(unittest.TestCase):
                     "--usd-colors", "anatomy", "--slicer-color", "0.1", "0.2", "0.3",
                     "--frames", "20", "--cycles-per-minute", "75",
                     "--usd-name", "Beat.usdc", "--segmenter", "nvsegment",
+                    "--motion-dir", "motion",
                 ])
             self.assertFalse((vtp / "result.json").exists())
             run.assert_called_once_with(
                 Path("ct.nrrd"), "Chest", Path(tmp), vtp, Path("ct"), Path("usd"),
                 "anatomy", (0.1, 0.2, 0.3), 20, 75.0, "Beat.usdc", "nvsegment", None,
-                phase="predict",
+                phase="predict", motion_dir=Path("motion"),
             )
 
     def test_segmenter_requirements(self) -> None:
@@ -389,7 +390,7 @@ class CardiacPredictionTests(unittest.TestCase):
         ):
             result = worker.run(
                 image_file, "Chest", root, vtp, ct_dir=ct, usd_dir=usd,
-                frames=2, phase="predict",
+                frames=2, phase="predict", motion_dir=root / "motion",
             )
         movement = run.call_args[0][0]
         self.assertEqual(movement.smoothing_sigma_mm, worker.SMOOTHING_SIGMA_MM)
@@ -418,6 +419,11 @@ class CardiacPredictionTests(unittest.TestCase):
         meshes = [p for p in stage.Traverse() if p.GetTypeName() == "Mesh"]
         self.assertEqual(len(meshes), 1)
         self.assertEqual(stage.GetEndTimeCode(), 1)
+        self.assertEqual(
+            [Path(f).name for f in result["motion"]],
+            ["Chest_s000_motion.mha", "Chest_s050_motion.mha"],
+        )
+        self.assertTrue(stage.GetPrimAtPath(f"/World/Fields/{worker.MOTION_NAME}"))
 
 
 if __name__ == "__main__":

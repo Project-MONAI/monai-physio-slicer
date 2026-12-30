@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import subprocess
 import tempfile
+from functools import partial
 from pathlib import Path
 from typing import IO, Any, Optional
 
@@ -31,6 +32,7 @@ LAST_OUTPUT_KEY = "MONAIPhysio/lastOutput"
 COLORS_KEY = "MONAIPhysio/colors"
 MESH_KEY = "MONAIPhysio/meshType"
 RESOLUTION_KEY = "MONAIPhysio/resolution"
+FIELDS_KEY = "MONAIPhysio/flowAndMotion"
 VIEW_KEY = "MONAIPhysio/viewWhenConverted"
 # Scene of segmented chest and abdomen models (TotalSegmentator structures).
 SAMPLE_MODELS = {
@@ -73,7 +75,9 @@ class MONAIPhysioUSDViewer(ScriptedLoadableModule):
             "open a USD file, or convert the scene to USD and view it. The "
             "visible models and segments, the volumes in the slice views and "
             "all frames of sequences are converted, or a single model, as "
-            "surfaces or as tetrahedra or hexahedra of a chosen size. AutoRun "
+            "surfaces or as tetrahedra or hexahedra of a chosen size. Flow and "
+            "motion are written as fields, from which the viewer draws arrows, "
+            "streamlines or particles, or as the surfaces that Slicer shows. AutoRun "
             "converts again when parameters or the scene change, and the open "
             "viewer follows. The USD file can also be opened in an Omniverse "
             "application.\n\n"
@@ -192,6 +196,25 @@ class MONAIPhysioUSDViewerWidget(ScriptedLoadableModuleWidget):
         self._mesh_changed()
         self.mesh_type.currentIndexChanged.connect(self._mesh_changed)
         self.resolution.valueChanged.connect(self._mesh_changed)
+        self.fields = qt.QComboBox()
+        self.fields.addItem("As fields (drawn by the viewer)", "fields")
+        self.fields.addItem(
+            "As surfaces (arrows, contours and streamlines, as Slicer shows them)",
+            "surfaces",
+        )
+        self.fields.toolTip = (
+            "As fields: the vectors of every nonlinear transform, shown or not, and "
+            "of the visible tetrahedral models with a velocity or displacement. The "
+            "viewer draws its own arrows, streamlines or particles from them; "
+            "other USD applications show nothing of them. "
+            "As surfaces: what the 3D views show of them, with its size and "
+            "colors, which any USD application shows."
+        )
+        fields = qt.QSettings().value(FIELDS_KEY, "fields")
+        self.fields.currentIndex = max(0, self.fields.findData(fields))
+        self.helper.write_fields = self._writes_fields()
+        self.fields.currentIndexChanged.connect(self._fields_changed)
+        form.addRow("Flow and motion", self.fields)
         self.output = qt.QLineEdit()
         self.output.placeholderText = "Temporary file; choose one to keep it"
         self.output.text = qt.QSettings().value(LAST_OUTPUT_KEY, "")
@@ -394,6 +417,16 @@ class MONAIPhysioUSDViewerWidget(ScriptedLoadableModuleWidget):
         if args:
             self._parameter_changed()
 
+    def _writes_fields(self) -> bool:
+        return self.fields.itemData(self.fields.currentIndex) != "surfaces"
+
+    def _fields_changed(self, index: Any = None) -> None:
+        self.helper.write_fields = self._writes_fields()
+        qt.QSettings().setValue(
+            FIELDS_KEY, "fields" if self.helper.write_fields else "surfaces"
+        )
+        self._parameter_changed()
+
     def _target(self) -> Path:
         text = self.output.text.strip()
         return Path(text) if text else Path(self.temporary.name) / "scene.usdc"
@@ -459,8 +492,9 @@ class MONAIPhysioUSDViewerWidget(ScriptedLoadableModuleWidget):
         modified = vtk.vtkCommand.ModifiedEvent
         watched: list[tuple[Any, int]] = []
         for node_class, content_event in (
-            ("vtkMRMLModelNode", "PolyDataModifiedEvent"),
+            ("vtkMRMLModelNode", "MeshModifiedEvent"),
             ("vtkMRMLVolumeNode", "ImageDataModifiedEvent"),
+            ("vtkMRMLTransformNode", "TransformModifiedEvent"),
             ("vtkMRMLSegmentationNode", None),
         ):
             for node in slicer.util.getNodesByClass(node_class):
@@ -475,8 +509,11 @@ class MONAIPhysioUSDViewerWidget(ScriptedLoadableModuleWidget):
                         (segmentation, segmentation.SegmentRemoved),
                         (segmentation, segmentation.SegmentModified),
                     ]
-                if node.GetDisplayNode() is not None:
-                    watched.append((node.GetDisplayNode(), modified))
+                watched += [
+                    (node.GetNthDisplayNode(index), modified)
+                    for index in range(node.GetNumberOfDisplayNodes())
+                    if node.GetNthDisplayNode(index) is not None
+                ]
         # They choose the volumes that are converted, or change what they contain.
         for node_class in (
             "vtkMRMLSliceCompositeNode", "vtkMRMLVolumeRenderingDisplayNode",
@@ -558,9 +595,64 @@ class MONAIPhysioUSDViewerTest(ScriptedLoadableModuleTest):
 
     def runTest(self) -> None:
         self.test_model_capture()
+        self.test_colors_outside_the_range()
         self.test_segment_capture()
         self.test_scene_capture()
         self.test_sequences_are_kept()
+        self.test_frames_that_show_nothing()
+        self.test_field_capture()
+        self.test_tetrahedra_capture()
+        self.test_fields_or_drawings()
+        self.test_drawings_follow_their_field()
+        self.test_field_that_rests_in_some_frames()
+        self.test_lines_become_tubes()
+        self.test_panel()
+
+    def test_colors_outside_the_range(self) -> None:
+        """Values outside the shown range have the first or the last color."""
+        import json
+
+        import numpy as np
+        from vtk.util.numpy_support import numpy_to_vtk, vtk_to_numpy
+
+        scene = slicer.mrmlScene
+        model = scene.AddNewNodeByClass("vtkMRMLModelNode")
+        table = scene.AddNewNodeByClass("vtkMRMLColorTableNode")
+        try:
+            ball = vtk.vtkSphereSource()
+            ball.Update()
+            mesh = ball.GetOutput()
+            values = numpy_to_vtk(np.arange(float(mesh.GetNumberOfPoints())), deep=True)
+            values.SetName("Value")
+            mesh.GetPointData().AddArray(values)
+            model.SetAndObservePolyData(mesh)
+            model.CreateDefaultDisplayNodes()
+            table.SetTypeToUser()
+            table.SetNumberOfColors(2)
+            table.SetColor(0, "Low", 0.0, 0.0, 1.0, 1.0)
+            table.SetColor(1, "High", 1.0, 0.0, 0.0, 1.0)
+            display = model.GetDisplayNode()
+            display.SetActiveScalarName("Value")
+            display.SetAndObserveColorNodeID(table.GetID())
+            display.SetScalarRangeFlag(display.UseManualScalarRange)
+            display.SetScalarRange(20.0, 30.0)
+            display.SetScalarVisibility(True)
+            with tempfile.TemporaryDirectory() as temporary:
+                snapshot = capture_model(model, Path(temporary))
+                metadata = json.loads(snapshot.read_text(encoding="utf-8"))
+                reader = vtk.vtkXMLPolyDataReader()
+                reader.SetFileName(str(snapshot.parent / "model.vtp"))
+                reader.Update()
+            shown = vtk_to_numpy(reader.GetOutput().GetPointData().GetArray("Value"))
+            np.testing.assert_array_equal(
+                metadata["rgba"],
+                np.where(shown[:, None] < 25.0, (0.0, 0.0, 1.0, 1.0), (1.0, 0.0, 0.0, 1.0)),
+            )
+        finally:
+            display = model.GetDisplayNode()
+            for node in (model, display, table):
+                if node is not None:
+                    scene.RemoveNode(node)
 
     def test_segment_capture(self) -> None:
         """Capture a segment that a transform mirrors, as Slicer displays it."""
@@ -773,6 +865,248 @@ class MONAIPhysioUSDViewerTest(ScriptedLoadableModuleTest):
                 if node.GetID() not in before and scene.IsNodePresent(node):
                     scene.RemoveNode(node)
 
+    def test_frames_that_show_nothing(self) -> None:
+        """Hide a model in the frames in which it has no points or no cells, as
+        streamlines of a flow at rest have, instead of leaving it out."""
+        import json
+
+        scene = slicer.mrmlScene
+        before = {scene.GetNthNode(i).GetID() for i in range(scene.GetNumberOfNodes())}
+        try:
+            ball = vtk.vtkSphereSource()
+            ball.Update()
+            seeds = vtk.vtkPolyData()
+            seeds.SetPoints(ball.GetOutput().GetPoints())
+            sequence = scene.AddNewNodeByClass("vtkMRMLSequenceNode", "Lines")
+            for item, shape in enumerate(
+                (vtk.vtkPolyData(), seeds, ball.GetOutput(), seeds)
+            ):
+                model = slicer.vtkMRMLModelNode()
+                model.SetAndObservePolyData(shape)
+                sequence.SetDataNodeAtValue(model, str(item))
+            browser = scene.AddNewNodeByClass("vtkMRMLSequenceBrowserNode", "Browser")
+            browser.SetAndObserveMasterSequenceNodeID(sequence.GetID())
+            proxy = browser.GetProxyNode(sequence)
+            proxy.CreateDefaultDisplayNodes()
+            logic = MONAIPhysioLogic()
+            objects = [("Lines", proxy, lambda d: capture_model(proxy, d))]
+            for shown in range(4):
+                browser.SetSelectedItemNumber(shown)
+                self.assertIn(proxy, logic.visible_models())
+                with tempfile.TemporaryDirectory() as temporary:
+                    (snapshot,), problems = logic.capture_objects(
+                        objects, Path(temporary)
+                    )
+                    frames = json.loads(snapshot.read_text(encoding="utf-8"))["frames"]
+                self.assertEqual(problems, [])
+                self.assertEqual(
+                    [frame["hidden"] for frame in frames], [True, True, False, True]
+                )
+            with tempfile.TemporaryDirectory() as temporary:
+                snapshots, problems = logic.capture_objects(
+                    objects, Path(temporary), all_frames=False
+                )
+            self.assertEqual(snapshots, [])
+            self.assertEqual(problems, ["Skipped 'Lines': it shows nothing."])
+        finally:
+            added = [scene.GetNthNode(i) for i in range(scene.GetNumberOfNodes())]
+            for node in added:
+                if node.GetID() not in before and scene.IsNodePresent(node):
+                    scene.RemoveNode(node)
+
+    def test_drawings_follow_their_field(self) -> None:
+        """Convert what is drawn of a field as it is at each frame, also while the
+        sequence plays, and leave nothing to draw that would look like new input."""
+        import json
+        import time
+
+        import SimpleITK as sitk
+
+        from MONAIPhysioLib import fields
+
+        scene = slicer.mrmlScene
+        before = {scene.GetNthNode(i).GetID() for i in range(scene.GetNumberOfNodes())}
+        try:
+            flow, _ = self._moving_field((1.0, 2.0, 3.0, 4.0))
+            browser = MONAIPhysioLogic.sequence_browser(flow)
+            lines = scene.AddNewNodeByClass("vtkMRMLModelNode", "Lines")
+            lines.SetNodeReferenceID(fields.DRAWN_FROM, flow.GetID())
+
+            def draw(*args: Any) -> None:
+                time.sleep(0.03)  # Longer than a frame of the playback.
+                ball = vtk.vtkSphereSource()
+                ball.SetCenter(10.0 * browser.GetSelectedItemNumber(), 0.0, 0.0)
+                ball.Update()
+                lines.SetAndObservePolyData(ball.GetOutput())
+
+            lines.AddObserver(fields.REDRAW, draw)
+            draw()
+            lines.CreateDefaultDisplayNodes()
+            browser.SetPlaybackRateFps(50.0)
+            browser.SetSelectedItemNumber(0)
+            browser.SetPlaybackActive(True)
+            deadline = time.time() + 5.0
+            while browser.GetSelectedItemNumber() == 0 and time.time() < deadline:
+                slicer.app.processEvents()
+            shown = browser.GetSelectedItemNumber()
+            self.assertNotEqual(shown, 0)  # It plays.
+            logic = MONAIPhysioLogic()
+            with tempfile.TemporaryDirectory() as temporary:
+                (drawn, field), problems = logic.capture_objects(
+                    [("Lines", lines, partial(logic.capture, lines)),
+                     ("Flow", flow, partial(fields.capture_field, flow))],
+                    Path(temporary),
+                )
+                metadata = json.loads(drawn.read_text(encoding="utf-8"))
+                centers = []
+                for frame in metadata["frames"]:
+                    reader = vtk.vtkXMLPolyDataReader()
+                    reader.SetFileName(str(Path(frame["snapshot"]).parent / "model.vtp"))
+                    reader.Update()
+                    centers.append(round(reader.GetOutput().GetCenter()[0]))
+                lengths = [
+                    sitk.ReadImage(
+                        str(Path(frame["snapshot"]).parent / "field.mha")
+                    ).GetPixel(1, 1, 1)[2]
+                    for frame in json.loads(field.read_text(encoding="utf-8"))["frames"]
+                ]
+            self.assertEqual(problems, [])
+            self.assertEqual(centers, [0, 10, 20, 30])
+            self.assertEqual(lengths, [1.0, 2.0, 3.0, 4.0])
+            self.assertTrue(metadata["drawing"])
+            self.assertTrue(browser.GetPlaybackActive())
+            self.assertEqual(browser.GetSelectedItemNumber(), shown)
+            self.assertEqual(round(lines.GetPolyData().GetCenter()[0]), 10 * shown)
+        finally:
+            for browser in slicer.util.getNodesByClass("vtkMRMLSequenceBrowserNode"):
+                if browser.GetID() not in before:
+                    browser.SetPlaybackActive(False)
+            added = [scene.GetNthNode(i) for i in range(scene.GetNumberOfNodes())]
+            for node in added:
+                if node.GetID() not in before and scene.IsNodePresent(node):
+                    scene.RemoveNode(node)
+
+    @staticmethod
+    def _moving_field(lengths: tuple[float, ...]) -> tuple[Any, Any]:
+        """The shown transform, and the sequence, of a field of vectors with a length
+        [mm] for each item. The transform of a length of 0 is the identity."""
+        scene = slicer.mrmlScene
+        sequence = scene.AddNewNodeByClass("vtkMRMLSequenceNode", "Fields")
+        for item, length in enumerate(lengths):
+            transform = vtk.vtkTransform()
+            if length:
+                vectors = vtk.vtkImageData()
+                vectors.SetDimensions(3, 3, 3)
+                vectors.AllocateScalars(vtk.VTK_DOUBLE, 3)
+                vectors.GetPointData().GetScalars().Fill(length)
+                transform = slicer.vtkOrientedGridTransform()
+                transform.SetDisplacementGridData(vectors)
+            node = slicer.vtkMRMLTransformNode()
+            node.SetAndObserveTransformToParent(transform)
+            sequence.SetDataNodeAtValue(node, str(item))
+        browser = scene.AddNewNodeByClass("vtkMRMLSequenceBrowserNode", "Browser")
+        browser.SetAndObserveMasterSequenceNodeID(sequence.GetID())
+        return browser.GetProxyNode(sequence), sequence
+
+    def test_field_that_rests_in_some_frames(self) -> None:
+        """Convert a motion whose reference frame has the identity, whichever of its
+        frames is shown, but no sequence of linear transforms."""
+        import json
+
+        from MONAIPhysioLib import fields
+
+        scene = slicer.mrmlScene
+        before = {scene.GetNthNode(i).GetID() for i in range(scene.GetNumberOfNodes())}
+        try:
+            motion, _ = self._moving_field((0.0, 2.0, 0.0))
+            still, _ = self._moving_field((0.0, 0.0))
+            logic = MONAIPhysioLogic()
+            objects = [("Motion", motion, partial(fields.capture_field, motion))]
+            for shown in range(3):
+                logic.sequence_browser(motion).SetSelectedItemNumber(shown)
+                self.assertIn(motion, logic.nonlinear_transforms())
+                self.assertNotIn(still, logic.nonlinear_transforms())
+                with tempfile.TemporaryDirectory() as temporary:
+                    (snapshot,), problems = logic.capture_objects(
+                        objects, Path(temporary)
+                    )
+                    frames = json.loads(snapshot.read_text(encoding="utf-8"))["frames"]
+                self.assertEqual(problems, [])
+                self.assertEqual([f["hidden"] for f in frames], [True, False, True])
+        finally:
+            added = [scene.GetNthNode(i) for i in range(scene.GetNumberOfNodes())]
+            for node in added:
+                if node.GetID() not in before and scene.IsNodePresent(node):
+                    scene.RemoveNode(node)
+
+    def test_panel(self) -> None:
+        """The choice for flow and motion reaches the export, and AutoRun sees a
+        transform change."""
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        panel = slicer.util.getModuleWidget("MONAIPhysioUSDViewer")
+        chosen = panel.fields.currentIndex
+        try:
+            for kind in ("surfaces", "fields"):
+                panel.fields.currentIndex = panel.fields.findData(kind)
+                self.assertEqual(panel.helper.write_fields, kind == "fields")
+        finally:
+            panel.fields.currentIndex = chosen
+        # A second click while the scene is captured starts nothing.
+        helper = panel.helper
+        with patch.object(helper, "work", Mock()), patch.object(
+            helper, "_chosen_objects"
+        ) as choose:
+            helper.run(Path("unused.usd"), quiet=True)
+        choose.assert_not_called()
+        all_frames = helper.all_frames.checked
+        try:
+            for frames in (True, False):
+                helper.all_frames.checked = frames
+                with patch.object(helper, "mesh_type", "surface"), patch.object(
+                    helper, "_chosen_objects", side_effect=ValueError("A test.")
+                ) as choose:
+                    helper.run(Path("unused.usd"), quiet=True)
+                choose.assert_called_once_with(frames)
+        finally:
+            helper.all_frames.checked = all_frames
+        seen: list[Any] = []
+        watcher = SimpleNamespace(
+            observations=[], _input_changed=lambda caller, event: seen.append(caller)
+        )
+        transform = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLTransformNode")
+        try:
+            MONAIPhysioUSDViewerWidget._observe_nodes(watcher)
+            transform.SetAndObserveTransformToParent(slicer.vtkOrientedGridTransform())
+            self.assertIn(transform, seen)
+        finally:
+            MONAIPhysioUSDViewerWidget._unobserve(watcher)
+            slicer.mrmlScene.RemoveNode(transform)
+
+    def test_lines_become_tubes(self) -> None:
+        """Convert lines, which USD would draw without a width that suits them."""
+        line = vtk.vtkLineSource()
+        line.SetPoint1(0.0, 0.0, 0.0)
+        line.SetPoint2(10.0, 0.0, 0.0)
+        line.Update()
+        model = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLModelNode", "Line")
+        try:
+            model.SetAndObservePolyData(line.GetOutput())
+            model.CreateDefaultDisplayNodes()
+            with tempfile.TemporaryDirectory() as temporary:
+                capture_model(model, Path(temporary))
+                reader = vtk.vtkXMLPolyDataReader()
+                reader.SetFileName(str(Path(temporary) / "model.vtp"))
+                reader.Update()
+            bounds = reader.GetOutput().GetBounds()
+            for value, expected in zip(bounds, (0.0, 10.0, -0.3, 0.3, -0.3, 0.3)):
+                self.assertAlmostEqual(value, expected, places=5)
+        finally:
+            display = model.GetDisplayNode()
+            slicer.mrmlScene.RemoveNode(model)
+            slicer.mrmlScene.RemoveNode(display)
+
     def test_scene_capture(self) -> None:
         """Capture a segment, a moved volume, and a model whose transform a
         sequence changes, and leave the scene as it was."""
@@ -860,6 +1194,388 @@ class MONAIPhysioUSDViewerTest(ScriptedLoadableModuleTest):
             for node in added:
                 if node.GetID() not in before and scene.IsNodePresent(node):
                     scene.RemoveNode(node)
+
+    def test_field_capture(self) -> None:
+        """Capture transforms as fields that move points as Slicer moves them, and
+        as the arrows and contours that it draws."""
+        import json
+
+        import numpy as np
+        import SimpleITK as sitk
+        from vtk.util.numpy_support import numpy_to_vtk
+
+        from MONAIPhysioLib import fields
+
+        scene = slicer.mrmlScene
+        before = {scene.GetNthNode(i).GetID() for i in range(scene.GetNumberOfNodes())}
+        flip = np.array([-1.0, -1.0, 1.0])
+
+        def lattice(size: tuple[int, int, int], spacing: Any, scale: float) -> Any:
+            """Smooth vectors [mm] on a grid that does not start at the origin."""
+            image = vtk.vtkImageData()
+            image.SetDimensions(*size)
+            image.SetSpacing(*spacing)
+            image.SetOrigin(-20.0, 5.0, 10.0)
+            k, j, i = np.indices(size[::-1]).reshape(3, -1)
+            vectors = scale * np.stack(
+                [np.sin(0.5 * i), np.cos(0.4 * j), np.sin(0.3 * (k + i))], axis=1
+            )
+            image.GetPointData().SetScalars(numpy_to_vtk(vectors, deep=True))
+            return image
+
+        turn = vtk.vtkMatrix4x4()
+        for row, values in enumerate(((0.0, -1.0, 0.0), (1.0, 0.0, 0.0), (0, 0, 1.0))):
+            for column, value in enumerate(values):
+                turn.SetElement(row, column, value)
+        # Mirrors, shears and scales.
+        above = vtk.vtkMatrix4x4()
+        for row, values in enumerate(
+            ((-1.0, 0.3, 0.0, 12.0), (0.0, 1.2, 0.1, -7.0), (0.2, 0.0, 0.9, 3.0))
+        ):
+            for column, value in enumerate(values):
+                above.SetElement(row, column, value)
+        try:
+            parent = scene.AddNewNodeByClass("vtkMRMLLinearTransformNode", "Above")
+            parent.SetMatrixTransformToParent(above)
+            grid = slicer.vtkOrientedGridTransform()
+            grid.SetDisplacementGridData(lattice((9, 8, 7), (4.0, 5.0, 6.0), 1.5))
+            grid.SetGridDirectionMatrix(turn)
+            grid.SetDisplacementScale(1.7)
+            grid.SetDisplacementShift(0.4)
+            inverse = slicer.vtkOrientedGridTransform()
+            inverse.SetDisplacementGridData(lattice((9, 8, 7), (4.0, 5.0, 6.0), 1.5))
+            inverse.Inverse()
+            spline = slicer.vtkOrientedBSplineTransform()
+            spline.SetCoefficientData(lattice((8, 7, 6), (9.0, 8.0, 10.0), 3.0))
+            nodes = {}
+            for name, transform in (
+                ("Grid", grid), ("Inverse", inverse), ("Spline", spline),
+            ):
+                kind = "BSpline" if name == "Spline" else "Grid"
+                nodes[name] = scene.AddNewNodeByClass(f"vtkMRML{kind}TransformNode", name)
+                nodes[name].SetAndObserveTransformToParent(transform)
+                nodes[name].SetAndObserveTransformNodeID(parent.GetID())
+            for name, node in nodes.items():
+                with tempfile.TemporaryDirectory() as temporary:
+                    snapshot = fields.capture_field(node, Path(temporary))
+                    metadata = json.loads(snapshot.read_text(encoding="utf-8"))
+                    field = sitk.ReadImage(str(snapshot.parent / metadata["field"]))
+                self.assertEqual(
+                    (metadata["quantity"], metadata["factor"], metadata["shown"]),
+                    ("displacement", 1e-3, False),
+                )
+                self.assertIn(node, MONAIPhysioLogic.nonlinear_transforms())
+                to_world, from_world = vtk.vtkGeneralTransform(), vtk.vtkGeneralTransform()
+                node.GetTransformToWorld(to_world)
+                parent.GetTransformFromWorld(from_world)
+                rng = np.random.default_rng(0)
+                for index in rng.integers(0, field.GetSize(), (40, 3)).tolist():
+                    place = np.array(field.TransformIndexToPhysicalPoint(index)) * flip
+                    moved = to_world.TransformPoint(from_world.TransformPoint(place))
+                    np.testing.assert_allclose(
+                        np.array(field.GetPixel(*index)) * flip, moved - place,
+                        atol=2e-3, err_msg=name,
+                    )
+            # A velocity, which its transform holds as millimeters per frame.
+            nodes["Grid"].SetAttribute(fields.QUANTITY, "velocity")
+            nodes["Grid"].SetAttribute(fields.FRAME_INTERVAL, "0.05")
+            with tempfile.TemporaryDirectory() as temporary:
+                snapshot = fields.capture_field(nodes["Grid"], Path(temporary))
+                metadata = json.loads(snapshot.read_text(encoding="utf-8"))
+            self.assertEqual(metadata["quantity"], "velocity")
+            self.assertAlmostEqual(metadata["factor"], 0.02)
+
+            # Slicer draws the whole motion to the world, with that of the parent.
+            node = nodes["Grid"]
+            node.SetAndObserveTransformNodeID(None)
+            # Without a region it draws nothing.
+            self.assertEqual(fields.shown_displays(node), [])
+            node.CreateDefaultDisplayNodes()
+            display = node.GetDisplayNode()
+            self.assertEqual(fields.shown_displays(node), [])
+            region = scene.AddNewNodeByClass("vtkMRMLMarkupsROINode", "Region")
+            region.SetSize(60.0, 60.0, 60.0)
+            region.SetCenter(-37.0, 21.0, 28.0)
+            display.SetAndObserveRegionNode(region)
+            display.SetVisibility(True)
+            display.SetVisibility3D(True)
+            self.assertEqual(fields.shown_displays(node), [display])
+            for mode, kind in (
+                (display.VIS_MODE_GLYPH, "arrows"), (display.VIS_MODE_GRID, "grid"),
+                (display.VIS_MODE_CONTOUR, "contours"),
+            ):
+                display.SetVisualizationMode(mode)
+                display.SetContourLevelsMmFromString("1.5")
+                self.assertEqual(fields.drawing_name(node, display), f"Grid {kind}")
+                with tempfile.TemporaryDirectory() as temporary:
+                    snapshot = fields.capture_transform_display(
+                        node, display, Path(temporary)
+                    )
+                    metadata = json.loads(snapshot.read_text(encoding="utf-8"))
+                    reader = vtk.vtkXMLPolyDataReader()
+                    reader.SetFileName(str(snapshot.parent / metadata["mesh"]))
+                    reader.Update()
+                drawn = reader.GetOutput()
+                self.assertGreater(drawn.GetNumberOfPolys(), 0)
+                self.assertTrue(metadata["drawing"])
+                self.assertEqual(metadata["color_by"], "speed_m_s")
+                self.assertEqual(len(metadata["rgba"]), drawn.GetNumberOfPoints())
+                if kind == "contours":
+                    low, high = drawn.GetPointData().GetArray("speed_m_s").GetRange()
+                    self.assertAlmostEqual(low, 1.5 * 0.02, places=5)
+                    self.assertAlmostEqual(high, 1.5 * 0.02, places=5)
+
+            # What has no grid of its own, or is moved by a nonlinear one, is refused.
+            points = [vtk.vtkPoints(), vtk.vtkPoints()]
+            for x, y, z in ((0, 0, 0), (9, 0, 0), (0, 9, 0), (0, 0, 9), (9, 9, 9)):
+                points[0].InsertNextPoint(x, y, z)
+                points[1].InsertNextPoint(x + 0.1 * y, y, z + 0.02 * x * y)
+            plate = vtk.vtkThinPlateSplineTransform()
+            plate.SetSourceLandmarks(points[0])
+            plate.SetTargetLandmarks(points[1])
+            plate.SetBasisToR()
+            general = scene.AddNewNodeByClass("vtkMRMLTransformNode", "Plate")
+            general.SetAndObserveTransformToParent(plate)
+            empty = scene.AddNewNodeByClass("vtkMRMLGridTransformNode", "Empty")
+            nodes["Spline"].SetAndObserveTransformNodeID(node.GetID())
+            with tempfile.TemporaryDirectory() as temporary:
+                for refused, reason in (
+                    (general, "no grid of its own"), (empty, "two points or more"),
+                    (nodes["Spline"], "nonlinear"),
+                ):
+                    with self.assertRaisesRegex(ValueError, reason):
+                        fields.capture_field(refused, Path(temporary))
+        finally:
+            added = [scene.GetNthNode(i) for i in range(scene.GetNumberOfNodes())]
+            for node in added:
+                if node.GetID() not in before and scene.IsNodePresent(node):
+                    scene.RemoveNode(node)
+
+    def test_fields_or_drawings(self) -> None:
+        """Convert a flow once: as its fields, or as what Slicer draws of it."""
+        from types import SimpleNamespace
+
+        from MONAIPhysioLib import fields
+
+        scene = slicer.mrmlScene
+        before = {scene.GetNthNode(i).GetID() for i in range(scene.GetNumberOfNodes())}
+        try:
+            mesh = vtk.vtkUnstructuredGrid()
+            points = vtk.vtkPoints()
+            for corner in ((0, 0, 0), (9, 0, 0), (0, 8, 0), (0, 0, 7)):
+                points.InsertNextPoint(*corner)
+            mesh.SetPoints(points)
+            mesh.InsertNextCell(vtk.VTK_TETRA, 4, (0, 1, 2, 3))
+            velocity = vtk.vtkFloatArray()
+            velocity.SetName("velocity_m_s")
+            velocity.SetNumberOfComponents(3)
+            velocity.SetNumberOfTuples(4)
+            velocity.Fill(1.0)
+            mesh.GetPointData().AddArray(velocity)
+            ball = vtk.vtkSphereSource()
+            ball.Update()
+            models = {}
+            for name, shape in (
+                ("Lumen", mesh), ("Wall", ball.GetOutput()), ("Lines", ball.GetOutput()),
+            ):
+                models[name] = scene.AddNewNodeByClass("vtkMRMLModelNode", name)
+                models[name].SetAndObserveMesh(shape)
+                models[name].CreateDefaultDisplayNodes()
+            transforms = {}
+            for name in ("Flow", "Motion"):
+                vectors = vtk.vtkImageData()
+                vectors.SetDimensions(3, 3, 3)
+                vectors.AllocateScalars(vtk.VTK_DOUBLE, 3)
+                vectors.GetPointData().GetScalars().Fill(1.0)
+                grid = slicer.vtkOrientedGridTransform()
+                grid.SetDisplacementGridData(vectors)
+                transforms[name] = scene.AddNewNodeByClass("vtkMRMLGridTransformNode", name)
+                transforms[name].SetAndObserveTransformToParent(grid)
+            transforms["Flow"].SetNodeReferenceID(
+                fields.SAMPLED_FROM, models["Lumen"].GetID()
+            )
+            models["Lines"].SetNodeReferenceID(
+                fields.DRAWN_FROM, transforms["Flow"].GetID()
+            )
+            transforms["Flow"].CreateDefaultDisplayNodes()
+            display = transforms["Flow"].GetDisplayNode()
+            display.SetAndObserveRegionNode(models["Lumen"])
+            display.SetVisibility(True)
+            display.SetVisibility3D(True)
+            display.SetVisualizationMode(display.VIS_MODE_GLYPH)
+
+            def chosen(
+                write_fields: bool, model: Any = None, all_frames: bool = True
+            ) -> list[tuple[str, str]]:
+                """The name of each of the test's objects, and what captures it."""
+                panel = SimpleNamespace(
+                    logic=MONAIPhysioLogic(), write_fields=write_fields,
+                    export_all=SimpleNamespace(checked=model is None),
+                    model=SimpleNamespace(currentNode=lambda: model),
+                    volumes=SimpleNamespace(checked=False),
+                )
+                objects = MONAIPhysioHelper._chosen_objects(panel, all_frames)
+                return sorted(
+                    (name, capture.func.__name__) for name, node, capture in objects
+                    if node.GetID() not in before
+                )
+
+            surfaces = [("Lumen", "capture"), ("Wall", "capture")]
+            lumen = ("Lumen (field)", "capture_tetrahedra")
+            flow = ("Flow (field)", "capture_field")
+            motion = ("Motion (field)", "capture_field")
+            self.assertEqual(chosen(True), sorted([*surfaces, lumen, motion]))
+            self.assertEqual(
+                chosen(False),
+                sorted([
+                    *surfaces, ("Lines", "capture"),
+                    ("Flow arrows", "capture_transform_display"),
+                ]),
+            )
+            # The resampled field is what there is of the flow if its source cannot
+            # be captured,
+            models["Lumen"].SetAndObserveTransformNodeID(transforms["Motion"].GetID())
+            self.assertEqual(chosen(True), sorted([*surfaces, lumen, flow, motion]))
+            # also if the transform is so in another frame,
+            bends, _ = self._moving_field((0.0, 1.0))
+            above = ("Fields (field)", "capture_field")
+            models["Lumen"].SetAndObserveTransformNodeID(bends.GetID())
+            self.assertEqual(
+                chosen(True), sorted([*surfaces, lumen, flow, motion, above])
+            )
+            once = sorted([*surfaces, lumen, motion, above])
+            self.assertEqual(chosen(True, all_frames=False), once)
+            # or if several sequence browsers move it,
+            moved, _ = self._moving_field((0.0, 0.0))
+            again, _ = self._moving_field((0.0, 0.0))
+            again.SetAndObserveTransformNodeID(moved.GetID())
+            models["Lumen"].SetAndObserveTransformNodeID(moved.GetID())
+            self.assertEqual(chosen(True), once)
+            models["Lumen"].SetAndObserveTransformNodeID(again.GetID())
+            self.assertEqual(
+                chosen(True), sorted([*surfaces, lumen, flow, motion, above])
+            )
+            self.assertEqual(chosen(True, all_frames=False), once)
+            models["Lumen"].SetAndObserveTransformNodeID(None)
+            # Its browser would make it anew.
+            scene.RemoveNode(MONAIPhysioLogic.sequence_browser(bends))
+            scene.RemoveNode(bends)
+            # has no tetrahedra in some frames,
+            sequence = scene.AddNewNodeByClass("vtkMRMLSequenceNode", "Lumens")
+            for item, shape in enumerate((mesh, vtk.vtkUnstructuredGrid())):
+                state = slicer.vtkMRMLModelNode()
+                state.SetAndObserveMesh(shape)
+                sequence.SetDataNodeAtValue(state, str(item))
+            browser = scene.AddNewNodeByClass("vtkMRMLSequenceBrowserNode", "Browser")
+            browser.SetAndObserveMasterSequenceNodeID(sequence.GetID())
+            moving = browser.GetProxyNode(sequence)
+            moving.CreateDefaultDisplayNodes()
+            transforms["Flow"].SetNodeReferenceID(fields.SAMPLED_FROM, moving.GetID())
+            for item in range(2):
+                browser.SetSelectedItemNumber(item)
+                self.assertEqual(
+                    chosen(True),
+                    sorted([
+                        *surfaces, lumen, ("Lumens", "capture"),
+                        ("Lumens (field)", "capture_tetrahedra"), flow, motion,
+                    ]),
+                )
+            with tempfile.TemporaryDirectory() as temporary:
+                _, problems = MONAIPhysioLogic().capture_objects(
+                    [("Lumens (field)", moving,
+                      partial(fields.capture_tetrahedra, moving))], Path(temporary),
+                )
+            self.assertIn("in some frames", problems[0])
+            moving.GetDisplayNode().SetVisibility(False)
+            transforms["Flow"].SetNodeReferenceID(
+                fields.SAMPLED_FROM, models["Lumen"].GetID()
+            )
+            # or is hidden.
+            models["Lumen"].GetDisplayNode().SetVisibility(False)
+            self.assertEqual(chosen(True), sorted([flow, motion, ("Wall", "capture")]))
+            self.assertEqual(chosen(True, models["Lumen"]), [surfaces[0], lumen])
+            self.assertEqual(chosen(False, models["Lumen"]), [surfaces[0]])
+            self.assertEqual(chosen(True, models["Lines"]), [("Lines", "capture")])
+        finally:
+            added = [scene.GetNthNode(i) for i in range(scene.GetNumberOfNodes())]
+            for node in added:
+                if node.GetID() not in before and scene.IsNodePresent(node):
+                    scene.RemoveNode(node)
+
+    def test_tetrahedra_capture(self) -> None:
+        """Capture a mirrored tetrahedral model with its fields and its surface."""
+        import json
+
+        import numpy as np
+        from vtk.util.numpy_support import numpy_to_vtk, vtk_to_numpy
+
+        from MONAIPhysioLib import fields
+
+        scene = slicer.mrmlScene
+        model = scene.AddNewNodeByClass("vtkMRMLModelNode", "Lumen")
+        mirror = scene.AddNewNodeByClass("vtkMRMLLinearTransformNode")
+        try:
+            mesh = vtk.vtkUnstructuredGrid()
+            points = vtk.vtkPoints()
+            corners = np.array(
+                [[0, 0, 0], [9, 0, 0], [0, 8, 0], [0, 0, 7], [9, 8, 7]], dtype=float
+            )
+            for corner in corners:
+                points.InsertNextPoint(*corner)
+            mesh.SetPoints(points)
+            for cell in ((0, 1, 2, 3), (1, 2, 3, 4)):
+                a, b, c, d = corners[list(cell)]
+                if np.dot(np.cross(b - a, c - a), d - a) < 0:
+                    cell = (cell[1], cell[0], *cell[2:])
+                mesh.InsertNextCell(vtk.VTK_TETRA, 4, cell)
+            velocity = np.array([[1.0, 2.0, 3.0]] * 5)
+            for name, values in (
+                ("velocity_m_s", velocity), ("pressure_mmhg", np.arange(5.0)),
+            ):
+                array = numpy_to_vtk(values, deep=True)
+                array.SetName(name)
+                mesh.GetPointData().AddArray(array)
+            model.SetAndObserveMesh(mesh)
+            model.CreateDefaultDisplayNodes()
+            matrix = vtk.vtkMatrix4x4()
+            matrix.SetElement(0, 0, -1.0)
+            matrix.SetElement(1, 3, 50.0)
+            mirror.SetMatrixTransformToParent(matrix)
+            model.SetAndObserveTransformNodeID(mirror.GetID())
+            self.assertIn(model, MONAIPhysioLogic.visible_models())
+            self.assertTrue(fields.has_field(model))
+            with tempfile.TemporaryDirectory() as temporary:
+                snapshot = fields.capture_tetrahedra(model, Path(temporary) / "field")
+                metadata = json.loads(snapshot.read_text(encoding="utf-8"))
+                reader = vtk.vtkXMLUnstructuredGridReader()
+                reader.SetFileName(str(snapshot.parent / metadata["field"]))
+                reader.Update()
+                surface = capture_model(model, Path(temporary) / "surface")
+                outside = vtk.vtkXMLPolyDataReader()
+                outside.SetFileName(str(surface.parent / "model.vtp"))
+                outside.Update()
+            field = reader.GetOutput()
+            # World RAS is (-x, y + 50, z) and LPS (x, -y - 50, z).
+            places = vtk_to_numpy(field.GetPoints().GetData())
+            np.testing.assert_allclose(places, corners * (1, -1, 1) - (0, 50, 0))
+            np.testing.assert_allclose(
+                vtk_to_numpy(field.GetPointData().GetArray("velocity_m_s")),
+                velocity * (1, -1, 1), atol=1e-6,
+            )
+            for index in range(2):
+                ids = field.GetCell(index).GetPointIds()
+                a, b, c, d = (places[ids.GetId(i)] for i in range(4))
+                self.assertGreater(np.dot(np.cross(b - a, c - a), d - a), 0)
+            self.assertEqual(outside.GetOutput().GetNumberOfPolys(), 6)
+            data = outside.GetOutput().GetPointData()
+            self.assertTrue(data.HasArray("pressure_mmhg"))
+            self.assertFalse(data.HasArray("velocity_m_s"))
+        finally:
+            display = model.GetDisplayNode()
+            scene.RemoveNode(model)
+            if display:
+                scene.RemoveNode(display)
+            scene.RemoveNode(mirror)
 
     def test_model_capture(self) -> None:
         """Verify a transformed sphere and source immutability in Slicer."""

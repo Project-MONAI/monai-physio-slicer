@@ -10,7 +10,7 @@ pretrained network is downloaded (once, into the weights folder). Writes
 ``result.json`` in the VTP folder listing the outputs. Run with PythonSlicer::
 
     python respiratory_simulation_worker.py --image CT.nrrd --name NAME
-        --weights-dir DIR --vtp-dir DIR [--ct-dir DIR]
+        --weights-dir DIR --vtp-dir DIR [--ct-dir DIR] [--motion-dir DIR]
         [--usd-dir DIR [--usd-colors slicer|anatomy] [--slicer-color R G B]]
 
 Needs a CUDA GPU that the installed PyTorch supports, for NV-Segment-CTMR;
@@ -78,6 +78,13 @@ SMOOTHING_SIGMA_MM = 10.0
 # slip layer (MONAI-Physio's
 # ProcessTransforms.restrict_deformation_field_to_normal_falloff_outside_mask).
 NORMAL_FADE_RATIO = 2.0
+# Spacing of the motion fields that are written for Slicer and the USD, and of
+# the grid that they are computed on. They are Gaussian-smoothed, so the only
+# finer detail is at the organ's surface, where the sliding stops.
+MOTION_SPACING_MM = 5.0
+MOTION_COMPUTE_SPACING_MM = 2.5
+# Name of the motion field in the USD.
+MOTION_NAME = "Lung_motion"
 # Margin kept around the lungs when cropping the CT for the shape-model fit,
 # beyond the 25 mm at which its distance maps saturate, and the isotropic
 # pitch the fit registers on (see fit_grid_image).
@@ -302,6 +309,132 @@ def predict_stages(
     return movement.process_time_series(**arguments)
 
 
+def binary_mask_on_grid(mask: Any, grid: Any, transform_tools: Any) -> Any:
+    """Resample a mask onto the deformation grid as a 0/1 mask."""
+    import itk
+    import numpy as np
+
+    binary = itk.image_from_array((itk.array_view_from_image(mask) > 0).astype(np.float32))
+    binary.CopyInformation(mask)
+    on_grid = transform_tools.transform_image(
+        binary, itk.IdentityTransform[itk.D, 3].New(), grid
+    )
+    result = itk.image_from_array((itk.array_from_image(on_grid) > 0.5).astype(np.uint8))
+    result.CopyInformation(on_grid)
+    return result
+
+
+def motion_grid(image: Any) -> tuple[Any, Any]:
+    """An image of MOTION_SPACING_MM voxels over ``image``, and its points in mm.
+
+    The motion fields are written on it. The points are in the order of the
+    image's array, one row of x, y and z per voxel.
+    """
+    import itk
+    import numpy as np
+    from monai_physio import ProcessImages
+
+    grid = ProcessImages().make_isotropic_image(image, MOTION_SPACING_MM)
+    shape = itk.array_view_from_image(grid).shape
+    index = np.indices(shape)[::-1].reshape(3, -1).T
+    axes = itk.array_from_matrix(grid.GetDirection()) * np.asarray(grid.GetSpacing())
+    points = np.asarray(grid.GetOrigin()) + index @ axes.T
+    return grid, points.astype(np.float32)
+
+
+def write_motion_field(displacements: Any, grid: Any, file: Path) -> str:
+    """Write how far each point of ``motion_grid`` moves [mm]; return the file."""
+    import itk
+    import numpy as np
+    from monai_physio import ProcessImages
+
+    shape = itk.array_view_from_image(grid).shape
+    field = ProcessImages().convert_array_to_image_of_vectors(
+        np.asarray(displacements, dtype=np.float32).reshape(*shape, 3),
+        ptype=np.float32,
+        reference_image=grid,
+    )
+    itk.imwrite(field, str(file), compression=True)
+    return str(file)
+
+
+def predict_motion_fields(
+    movement: Any,
+    phases: PhaseProgress,
+    start: float,
+    end: float,
+    image: Any,
+    organ_mask: Any,
+    motion_dir: Path,
+    name: str,
+    *,
+    shape_parameters: Path,
+    stages: list[float],
+    fitted_reference_mesh: Path,
+) -> list[str]:
+    """Write how the organ and the tissue around it move to each stage.
+
+    Each file holds, for the points of a regular grid over ``image``, the
+    displacement from the reference CT to the stage. The fields are the forward
+    counterpart of those that warp the CT, with ``movement``'s settings: outside
+    ``organ_mask`` only the motion along the organ's surface normal is kept, and
+    it fades to zero on one boundary shared by every stage. Beyond that boundary
+    a residue of the smoothing of less than 0.01 mm can remain.
+    """
+    import numpy as np
+    import pyvista as pv
+    from monai_physio import ProcessImages, ProcessTransforms
+
+    tools = ProcessTransforms(log_level=movement.log_level)
+    field_grid = ProcessImages(log_level=movement.log_level).make_isotropic_image(
+        image, MOTION_COMPUTE_SPACING_MM
+    )
+    interior = binary_mask_on_grid(organ_mask, field_grid, tools)
+    grid, points = motion_grid(image)
+    progress(start, "Finding where the motion fades out")
+    boundary_end = start + 0.4 * (end - start)
+    phases.phase(start, boundary_end)
+    boundary = movement.create_zero_displacement_distance_map(
+        shape_parameters, stages, field_grid, fitted_reference_mesh, interior,
+        direction="forward",
+    )
+    files = []
+    share = (end - boundary_end) / len(stages)
+    for index, stage in enumerate(stages):
+        progress(boundary_end + index * share, f"Motion field {index + 1}")
+        phases.phase(
+            boundary_end + index * share, boundary_end + (index + 1) * share
+        )
+        transform, _ = movement.stage_transform(
+            shape_parameters, stage, field_grid, fitted_reference_mesh,
+            direction="forward", exterior_mask=interior,
+            zero_displacement_distance_map=boundary,
+        )
+        moved = tools.transform_pvcontour(pv.PolyData(points), transform).points
+        files.append(write_motion_field(
+            np.asarray(moved, dtype=np.float32) - points, grid,
+            motion_dir / f"{name}_s{int(stage * 100):03d}_motion.mha",
+        ))
+    return files
+
+
+def add_motion_to_usd(
+    usd_file: str, name: str, files: list[str], frames_per_second: float
+) -> None:
+    """Add the motion fields to the animated USD, one per frame.
+
+    The surfaces already show the motion, so the field is hidden until the user
+    of the viewer chooses how to draw it.
+    """
+    from monai_physio import ConvertFieldsToUSD
+
+    convert = ConvertFieldsToUSD(
+        name, files, [frame / frames_per_second for frame in range(len(files))]
+    )
+    convert.set_display("none")
+    convert.add_to_usd(usd_file)
+
+
 def stale_lung_model_warning(
     model_dir: Path, mean_points: int, pca_model: dict[str, Any]
 ) -> Optional[str]:
@@ -367,6 +500,7 @@ def run(
     cycles_per_minute: float = DEFAULT_CYCLES_PER_MINUTE,
     usd_name: Optional[str] = None,
     phase: str = "all",
+    motion_dir: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Run the simulation and return the result listing written to result.json.
 
@@ -395,7 +529,7 @@ def run(
     fps = frames_per_second(frames, cycles_per_minute)
     log_level = logging.INFO
     logging.basicConfig(level=log_level, stream=sys.stdout)
-    for directory in (vtp_dir, ct_dir, usd_dir):
+    for directory in (vtp_dir, ct_dir, usd_dir, motion_dir):
         if directory is not None:
             directory.mkdir(parents=True, exist_ok=True)
     model_dir = weights_dir / WEIGHTS_SUBFOLDER
@@ -501,11 +635,13 @@ def run(
         for required in (pca_coefficients_file, fitted_reference_mesh_file, mask_file):
             if not required.exists():
                 raise FileNotFoundError(f"Missing shape-model fit output: {required}")
-        # Only the CT warp needs the CT and the organ mask.
-        patient_image = read_ct(image_file, quiet=True) if ct_dir else None
-        lung_only_mask = itk.imread(str(mask_file)) if ct_dir else None
+        # Only the CT warp and the motion fields need the CT and the organ mask.
+        needed = ct_dir is not None or motion_dir is not None
+        patient_image = read_ct(image_file, quiet=True) if needed else None
+        lung_only_mask = itk.imread(str(mask_file)) if needed else None
 
-    predict_end = 92 if usd_dir is not None else 98
+    motion_end = 92 if usd_dir is not None else 98
+    predict_end = motion_end - 10 if motion_dir is not None else motion_end
     progress(
         60, f"Predicting {frames} respiratory stages"
         + (" and warping the CT" if ct_dir else "")
@@ -536,10 +672,18 @@ def run(
             Path(warped_file).replace(moved)
             images.append(str(moved))
 
+    motion_files: list[str] = []
+    if motion_dir is not None:
+        motion_files = predict_motion_fields(
+            movement, phases, predict_end, motion_end, patient_image, lung_only_mask,
+            motion_dir, name, shape_parameters=pca_coefficients_file, stages=stages,
+            fitted_reference_mesh=fitted_reference_mesh_file,
+        )
+
     usd_file = None
     if usd_dir is not None:
-        progress(predict_end, f"Writing the USD with {usd_colors} colors")
-        phases.phase(predict_end, 99)
+        progress(motion_end, f"Writing the USD with {usd_colors} colors")
+        phases.phase(motion_end, 99)
         usd_workflow = WorkflowConvertVTKToUSD(log_level=log_level)
         usd_workflow.set_appearance("anatomy" if usd_colors == "anatomy" else "solid")
         usd_workflow.set_anatomy_type("lung" if usd_colors == "anatomy" else None)
@@ -554,6 +698,8 @@ def run(
                 output_directory=usd_dir,
             )["usd_file"]
         )
+        if motion_files:
+            add_motion_to_usd(usd_file, MOTION_NAME, motion_files, fps)
 
     MONAIPhysioBase.set_progress_callback(None)
     result = {
@@ -561,6 +707,7 @@ def run(
         "frames_per_second": fps,
         "surfaces": [str(p) for p in infer_result["predicted_surfaces"]],
         "images": images,
+        "motion": motion_files,
         "usd": usd_file,
     }
     (vtp_dir / "result.json").write_text(json.dumps(result), encoding="utf-8")
@@ -616,6 +763,8 @@ def main(argv: Optional[list[str]] = None) -> None:
     parser.add_argument("--weights-dir", type=Path, required=True)
     parser.add_argument("--vtp-dir", type=Path, required=True)
     parser.add_argument("--ct-dir", type=Path)
+    parser.add_argument("--motion-dir", type=Path,
+                        help="write the displacement field of each stage here")
     parser.add_argument("--usd-dir", type=Path)
     parser.add_argument("--usd-colors", choices=USD_COLORS, default="slicer")
     parser.add_argument("--usd-name",
@@ -664,6 +813,7 @@ def main(argv: Optional[list[str]] = None) -> None:
         args.image, args.name, args.weights_dir, args.vtp_dir, args.ct_dir,
         args.usd_dir, args.usd_colors, tuple(args.slicer_color),
         args.frames, args.cycles_per_minute, args.usd_name, phase=phase,
+        motion_dir=args.motion_dir,
     )
 
 

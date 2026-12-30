@@ -28,6 +28,14 @@ _SIBLING = Path(__file__).resolve().parent.parent / "MONAIPhysioUSDViewer"
 if _SIBLING.is_dir() and str(_SIBLING) not in sys.path:
     sys.path.append(str(_SIBLING))
 
+from MONAIPhysioLib.fields import (  # noqa: E402
+    DRAWN_FROM,
+    FRAME_INTERVAL,
+    QUANTITY,
+    REDRAW,
+    SAMPLED_FROM,
+    displacement_transform,
+)
 from MONAIPhysioLib.helper import MONAIPhysioHelper  # noqa: E402
 from MONAIPhysioLib.runtime import (  # noqa: E402
     flow_dependency_problem,
@@ -341,6 +349,7 @@ class FlowStreamlines:
             events.append((field, slicer.vtkMRMLTransformNode.TransformModifiedEvent))
         for node, event in events:
             self._observations.append((node, node.AddObserver(event, self._schedule)))
+        self._observations.append((output, output.AddObserver(REDRAW, self.update)))
 
     def configure(
         self, spacing_mm: Optional[float] = None, length_mm: Optional[float] = None,
@@ -427,9 +436,13 @@ class FlowStreamlines:
         arrive before then (dragging the region sends many)."""
         if not self._pending:
             self._pending = True
-            qt.QTimer.singleShot(0, self.update)
+            qt.QTimer.singleShot(0, self._update_if_pending)
 
-    def update(self) -> None:
+    def _update_if_pending(self) -> None:
+        if self._pending:
+            self.update()
+
+    def update(self, *args: Any) -> None:
         """Trace the streamlines of the shown frame now."""
         import numpy as np
         import vtk
@@ -585,43 +598,6 @@ class MONAIPhysioAortaFlowLogic(ScriptedLoadableModuleLogic):
         if storage is not None:
             scene.RemoveNode(storage)
         scene.RemoveNode(node)
-
-    @staticmethod
-    def displacement_transform(path: str) -> Any:
-        """A vtkOrientedGridTransform in RAS from an LPS ITK displacement field.
-
-        The field holds how far blood moves in one frame interval (mm), so the
-        transform maps each point to where its blood is one frame later. VTK
-        holds the edge value beyond the grid; the worker's fields have a zero
-        border (aorta_flow_views.field_grid pads the lumen by one voxel).
-        """
-        import numpy as np
-        import SimpleITK as sitk
-        import vtk
-        from vtk.util import numpy_support
-
-        image = sitk.ReadImage(path)
-        flip = np.diag(LPS_TO_RAS)
-        vectors = sitk.GetArrayFromImage(image).reshape(-1, 3) @ flip
-        grid = vtk.vtkImageData()
-        grid.SetDimensions(*image.GetSize())
-        grid.SetSpacing(*image.GetSpacing())
-        grid.SetOrigin(*(flip @ np.asarray(image.GetOrigin())))
-        array = numpy_support.numpy_to_vtk(
-            np.ascontiguousarray(vectors, dtype=np.float64), deep=True
-        )
-        array.SetName("displacement_mm")
-        grid.GetPointData().SetScalars(array)
-        direction = flip @ np.asarray(image.GetDirection()).reshape(3, 3)
-        matrix = vtk.vtkMatrix4x4()
-        for row in range(3):
-            for column in range(3):
-                matrix.SetElement(row, column, direction[row, column])
-        transform = slicer.vtkOrientedGridTransform()
-        transform.SetDisplacementGridData(grid)
-        transform.SetGridDirectionMatrix(matrix)
-        transform.SetInterpolationModeToLinear()
-        return transform
 
     @staticmethod
     def seed_ball(inlet: dict[str, Any]) -> tuple[list[float], float]:
@@ -961,15 +937,21 @@ class MONAIPhysioAortaFlowLogic(ScriptedLoadableModuleLogic):
         def transforms() -> Any:
             for path in flow["velocity"]:
                 node = scene.AddNewNodeByClass("vtkMRMLGridTransformNode")
-                node.SetAndObserveTransformToParent(self.displacement_transform(path))
+                node.SetAndObserveTransformToParent(displacement_transform(path))
+                # Each frame, since the shown node takes over what its frame has.
+                node.SetAttribute(QUANTITY, "velocity")
+                node.SetAttribute(FRAME_INTERVAL, repr(self.frame_interval_s))
                 yield node
 
+        self.frame_interval_s = float(flow["frame_interval_s"])
         field, field_proxy = self._sequence(
             browser, "Aorta velocity", "time", "s", times, transforms(),
         )
         created += [field, field_proxy]
-        self.frame_interval_s = float(flow["frame_interval_s"])
         if field_proxy is not None:
+            if lumen_proxy is not None:
+                field_proxy.SetNodeReferenceID(SAMPLED_FROM, lumen_proxy.GetID())
+                line_proxy.SetNodeReferenceID(DRAWN_FROM, field_proxy.GetID())
             field_proxy.CreateDefaultDisplayNodes()
             arrows = field_proxy.GetDisplayNode()
             arrows.SetName("Aorta velocity arrows")
@@ -1002,6 +984,8 @@ class MONAIPhysioAortaFlowLogic(ScriptedLoadableModuleLogic):
             output = scene.AddNewNodeByClass("vtkMRMLModelNode", "Aorta streamlines from seeds")
             output.CreateDefaultDisplayNodes()
             self._color_by_speed(output, self.streamline_table)
+            for drawn in (ball, output):
+                drawn.SetNodeReferenceID(DRAWN_FROM, field_proxy.GetID())
             created += [point, ball, output]
             self.streamlines = FlowStreamlines(
                 point, output, lumen=lumen_proxy,
@@ -2117,6 +2101,31 @@ class MONAIPhysioAortaFlowTest(ScriptedLoadableModuleTest):
                         streamlines.update()
             finally:
                 from_field.cleanup()
+            # At once, if an export asks for the lines of the shown frame.
+            browser.SetSelectedItemNumber(1)
+            lines = logic.streamlines.output
+            traced_at = lines.GetPolyData().GetMTime()
+            lines.InvokeEvent(REDRAW)
+            self.assertFalse(logic.streamlines._pending)
+            redrawn_at = lines.GetPolyData().GetMTime()
+            self.assertGreater(redrawn_at, traced_at)
+            slicer.app.processEvents()  # Nothing is left to trace.
+            self.assertEqual(lines.GetPolyData().GetMTime(), redrawn_at)
+            # What the nodes mean, for the export: one flow, as velocities.
+            for item in (0, 1):
+                browser.SetSelectedItemNumber(item)
+                self.assertEqual(proxy.GetAttribute(QUANTITY), "velocity")
+                self.assertAlmostEqual(float(proxy.GetAttribute(FRAME_INTERVAL)), 0.03)
+            self.assertIs(
+                proxy.GetNodeReference(SAMPLED_FROM), logic.streamlines.lumen
+            )
+            drawings = [
+                node for node in slicer.util.getNodesByClass("vtkMRMLModelNode")
+                if node.GetNodeReference(DRAWN_FROM) is proxy
+            ]
+            self.assertEqual(len(drawings), 3)
+            self.assertIn(lines, drawings)
+            self.assertIn(logic.streamlines.ball, drawings)
             self._check_field_display(logic, proxy)
         finally:
             if logic.streamlines is not None:

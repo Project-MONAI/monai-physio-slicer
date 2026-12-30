@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import locale
 import sys
 import tempfile
 import types
@@ -725,10 +726,305 @@ class UsdRoundTripTests(unittest.TestCase):
             list(image.GetAttribute("physio:image_display:planes").Get()), ["coronal"]
         )
         with redirect_stdout(io.StringIO()), self.assertRaisesRegex(
-            ValueError, "No volume could be converted"
+            ValueError, "No volume or field could be converted"
         ):
             worker.export_snapshots([moving], self.path / "none.usdc")
         self.assertFalse((self.path / "none.usdc").exists())
+
+    def motion(self, folder: str, vector: tuple[float, float, float], name: str,
+               shown: bool = False, **meaning: Any) -> Path:
+        """A snapshot of a transform that moves each point [mm], as capture_field()
+        writes it, on 3 x 4 x 5 points."""
+        import itk
+        import numpy as np
+
+        directory = self.path / folder
+        directory.mkdir()
+        vectors = np.tile(np.array(vector, np.float32), (5, 4, 3, 1))
+        image = itk.image_from_array(vectors, is_vector=True)
+        image.SetSpacing((10.0, 10.0, 10.0))
+        image.SetOrigin((-10.0, -20.0, 30.0))
+        itk.imwrite(image, str(directory / "field.mha"))
+        path = directory / "snapshot.json"
+        path.write_text(json.dumps({
+            "version": 1, "field": "field.mha", "name": name, "shown": shown,
+            "quantity": "displacement", "factor": 1e-3, **meaning,
+        }))
+        return path
+
+    def lumen(self, folder: str, speed: float, cells: bool = True) -> Path:
+        """A snapshot of a tetrahedral model, as capture_tetrahedra() writes it."""
+        import numpy as np
+        import pyvista as pv
+
+        directory = self.path / folder
+        directory.mkdir()
+        mesh = pv.ImageData(dimensions=(3, 3, 3), spacing=(5.0, 5.0, 5.0)).to_tetrahedra()
+        mesh.point_data["velocity_m_s"] = np.tile([0.0, 0.0, speed], (mesh.n_points, 1))
+        mesh.point_data["speed_m_s"] = np.full(mesh.n_points, speed)
+        mesh.point_data["pressure_mmhg"] = np.full(mesh.n_points, 100.0)
+        (mesh if cells else pv.UnstructuredGrid()).save(directory / "field.vtu")
+        path = directory / "snapshot.json"
+        path.write_text(json.dumps({
+            "version": 1, "field": "field.vtu", "name": "Aorta lumen", "shown": True,
+        }))
+        return path
+
+    def test_fields_with_and_without_models(self) -> None:
+        import numpy as np
+        from pxr import Usd, UsdGeom
+
+        def values(prim: Any, name: str, time: float) -> Any:
+            primvar = UsdGeom.PrimvarsAPI(prim).GetPrimvar(f"physio:{name}")
+            return np.unique(np.asarray(primvar.Get(time)), axis=0)
+
+        def mode(prim: Any) -> str:
+            return str(prim.GetAttribute("physio:flow_display:mode").Get())
+
+        breath = snapshot_module.join_frames([
+            self.motion(f"b{i}", (0.0, 5.0 * (i + 1), 0.0), "Lung motion")
+            for i in range(2)
+        ], [0.0, 0.5])
+        blood = self.motion(
+            "blood", (0.0, 0.0, 20.0), "Aorta velocity", shown=True,
+            quantity="velocity", factor=1e-3 / 0.05,
+        )
+        lumen = snapshot_module.join_frames(
+            [self.lumen(f"l{i}", 0.1 + i) for i in range(2)], [0.0, 0.5]
+        )
+        model = snapshot_module.capture_model(self.model, self.path / "model")
+        for name, snapshots in (
+            ("fields", [breath, blood, lumen]), ("all", [breath, model, blood, lumen])
+        ):
+            with self.subTest(name=name), redirect_stdout(io.StringIO()):
+                output = worker.export_snapshots(snapshots, self.path / f"{name}.usdc")
+                stage = Usd.Stage.Open(str(output))
+                prims = stage.GetPrimAtPath("/World/Fields").GetChildren()
+                self.assertEqual(
+                    [p.GetName() for p in prims],
+                    ["Lung_motion", "Aorta_velocity", "Aorta_lumen"],
+                )
+                last = 0.5 * stage.GetTimeCodesPerSecond()
+                # LPS (x, y, z) is (x, z, -y) in the file. The breath is hidden in
+                # Slicer, so in the viewer at first.
+                np.testing.assert_allclose(
+                    values(prims[0], "displacement_m", last), [[0.0, 0.0, -0.01]]
+                )
+                self.assertEqual([mode(p) for p in prims], ["none"] + ["particles"] * 2)
+                # 20 mm in a frame of 0.05 s.
+                np.testing.assert_allclose(
+                    values(prims[1], "velocity_m_s", 0.0), [[0.0, 0.4, 0.0]], rtol=1e-6
+                )
+                for time, speed in ((0.0, 0.1), (last, 1.1)):
+                    np.testing.assert_allclose(
+                        values(prims[2], "velocity_m_s", time), [[0.0, speed, 0.0]],
+                        rtol=1e-6,
+                    )
+                np.testing.assert_allclose(
+                    values(prims[2], "pressure_pa", last), 13332.2387, rtol=1e-6
+                )
+                self.assertFalse(prims[2].HasAttribute("primvars:physio:speed_m_s"))
+                self.assertEqual(stage.GetEndTimeCode(), last)
+                self.assertEqual(
+                    bool(stage.GetPrimAtPath("/World/SlicerModel")), name == "all"
+                )
+
+    def test_field_that_cannot_be_written_is_skipped(self) -> None:
+        from pxr import Usd
+
+        still = self.motion("still", (0.0, 0.0, 0.0), "Identity")
+        empty = snapshot_module.join_frames(
+            [self.lumen("full", 1.0), self.lumen("empty", 1.0, cells=False)], [0.0, 0.5]
+        )
+        broken = self.motion("broken", (1.0, 0.0, 0.0), "Unreadable")
+        (broken.parent / "field.mha").write_text("no image")
+        good = self.motion("good", (1.0, 0.0, 0.0), "Motion")
+        output = io.StringIO()
+        with redirect_stdout(output):
+            usd = worker.export_snapshots(
+                [still, empty, broken, good], self.path / "some.usdc"
+            )
+        self.assertIn("Skipped the field 'Identity': ", output.getvalue())
+        self.assertIn("zero everywhere", output.getvalue())
+        self.assertIn("Skipped the field 'Aorta lumen': ", output.getvalue())
+        self.assertIn("Skipped the field 'Unreadable': ", output.getvalue())
+        stage = Usd.Stage.Open(str(usd))
+        (field,) = stage.GetPrimAtPath("/World/Fields").GetChildren()
+        self.assertEqual(field.GetName(), "Motion")
+        with redirect_stdout(io.StringIO()), self.assertRaisesRegex(
+            ValueError, "No volume or field could be converted"
+        ):
+            worker.export_snapshots([still], self.path / "none.usdc")
+        self.assertFalse((self.path / "none.usdc").exists())
+
+    def test_motion_that_rests_in_some_frames(self) -> None:
+        """As at the reference frame, whose transform is the identity."""
+        import numpy as np
+        from pxr import Usd, UsdGeom
+
+        moved = self.motion("moved", (0.0, 0.0, 7.0), "Motion")
+        series = snapshot_module.join_frames([None, moved, None], [0.0, 0.5, 1.0])
+        with redirect_stdout(io.StringIO()):
+            output = worker.export_snapshots([series], self.path / "rests.usdc")
+        stage = Usd.Stage.Open(str(output))
+        (prim,) = stage.GetPrimAtPath("/World/Fields").GetChildren()
+        vectors = UsdGeom.PrimvarsAPI(prim).GetPrimvar("physio:displacement_m")
+        rate = stage.GetTimeCodesPerSecond()
+        for time_s, expected in ((0.0, 0.0), (0.5, 0.007), (1.0, 0.0)):
+            np.testing.assert_allclose(
+                np.asarray(vectors.Get(time_s * rate)),
+                np.tile([0.0, expected, 0.0], (60, 1)), rtol=1e-6,
+            )
+
+    def test_folder_with_any_name(self) -> None:
+        """ITK reads the snapshots of fields and volumes also if the name of their
+        folder has characters that the code page of Windows lacks."""
+        from pxr import Usd
+
+        before = locale.setlocale(locale.LC_CTYPE)
+        self.addCleanup(locale.setlocale, locale.LC_CTYPE, before)
+        for name in ("Zürich", "日本"):
+            # Moved there, since this test cannot write there with ITK either.
+            field = self.motion("field", (1.0, 0.0, 0.0), "Motion")
+            folder = field.parent.rename(self.path / name)
+            output = folder / "scene.usdc"
+            with self.subTest(name=name), redirect_stdout(io.StringIO()):
+                locale.setlocale(locale.LC_CTYPE, before)
+                worker.main([str(output), str(folder / field.name)])
+                stage = Usd.Stage.Open(str(output))
+                self.assertTrue(stage.GetPrimAtPath("/World/Fields/Motion"))
+
+    def test_time_codes_of_fields_and_surfaces_agree(self) -> None:
+        from pxr import Usd
+
+        times = [i / 33.3 for i in range(8)]
+        surface = snapshot_module.join_frames([
+            snapshot_module.capture_model(self.model, self.path / f"s{i}")
+            for i in range(8)
+        ], times)
+        # Bring it to another shape, so that every frame is written.
+        for i in range(8):
+            path = self.path / f"s{i}" / "model.vtp"
+            reader = vtk.vtkXMLPolyDataReader()
+            reader.SetFileName(str(path))
+            reader.Update()
+            reader.GetOutput().GetPoints().SetPoint(0, float(i), 1.0, 2.0)
+            writer = vtk.vtkXMLPolyDataWriter()
+            writer.SetFileName(str(path))
+            writer.SetInputData(reader.GetOutput())
+            writer.Write()
+        field = snapshot_module.join_frames([
+            self.motion(f"f{i}", (1.0 + i, 0.0, 0.0), "Motion") for i in range(8)
+        ], times)
+        with redirect_stdout(io.StringIO()):
+            output = worker.export_snapshots([surface, field], self.path / "t.usdc")
+        stage = Usd.Stage.Open(str(output))
+        (mesh,) = stage.GetPrimAtPath("/World/SlicerModel").GetChildren()
+        vectors = stage.GetPrimAtPath("/World/Fields/Motion").GetAttribute(
+            "primvars:physio:displacement_m"
+        )
+        codes = mesh.GetAttribute("points").GetTimeSamples()
+        self.assertEqual(len(codes), 8)
+        self.assertEqual(codes, vectors.GetTimeSamples())
+
+    def test_surface_that_shows_nothing_in_some_frames(self) -> None:
+        """As arrows of a flow that is still at that time."""
+        from pxr import Usd, UsdGeom
+
+        for drawing in (False, True):
+            folder = self.path / f"drawing {drawing}"
+            path = snapshot_module.capture_model(self.model, folder / "shown", drawing)
+            # Nothing is there in the first frame, and it is not displayed in the last.
+            self.display.GetVisibility.return_value = False
+            off = snapshot_module.capture_model(self.model, folder / "off", drawing)
+            self.display.GetVisibility.return_value = True
+            series = snapshot_module.join_frames([None, path, off], [0.0, 0.5, 1.0])
+            with redirect_stdout(io.StringIO()):
+                output = worker.export_snapshots([series], folder / "scene.usdc")
+            stage = Usd.Stage.Open(str(output))
+            (prim,) = stage.GetPrimAtPath("/World/SlicerModel").GetChildren()
+            mesh = UsdGeom.Mesh(prim)
+            codes = [t * stage.GetTimeCodesPerSecond() for t in (0.0, 0.5, 1.0)]
+            self.assertEqual(
+                [mesh.GetVisibilityAttr().Get(code) for code in codes],
+                ["invisible", "inherited", "invisible"],
+            )
+            points = [mesh.GetPointsAttr().Get(code) for code in codes]
+            self.assertEqual({len(p) for p in points}, {len(points[1])})
+            # MONAI-Physio's viewer does not play the visibility: a drawing has no
+            # size in these frames.
+            places = [len({tuple(point) for point in p}) for p in points]
+            self.assertGreater(places[1], 1)
+            hidden = 1 if drawing else places[1]
+            self.assertEqual(places, [hidden, places[1], hidden])
+
+    def test_drawings_stay_surfaces_with_their_colors(self) -> None:
+        """Arrows enclose no volume, and are no anatomy."""
+        from pxr import Usd, UsdGeom, UsdShade
+
+        drawing = snapshot_module.capture_model(self.model, self.path / "drawing")
+        metadata = json.loads(drawing.read_text())
+        drawing.write_text(json.dumps({**metadata, "drawing": True, "name": "Arrows"}))
+        self.capture_cube()
+        with redirect_stdout(io.StringIO()):
+            output = worker.export_snapshots(
+                [self.path / "snapshot.json", drawing], self.path / "mixed.usdc",
+                colors="anatomy", mesh_type="tetrahedra", resolution=2.0,
+            )
+        stage = Usd.Stage.Open(str(output))
+        prims = stage.GetPrimAtPath("/World/SlicerModel").GetChildren()
+        self.assertEqual(len(prims), 2)
+        arrows, cube = sorted(prims, key=lambda prim: prim.GetName() != "Arrows")
+        self.assertTrue(cube.IsA(UsdGeom.TetMesh))
+        self.assertTrue(arrows.IsA(UsdGeom.Mesh))
+        looks = [
+            UsdShade.MaterialBindingAPI(p).ComputeBoundMaterial()[0].GetPath().name
+            for p in (cube, arrows)
+        ]
+        self.assertIn("OmniSurface", looks[0])
+        self.assertNotIn("OmniSurface", looks[1])
+        color = UsdGeom.Mesh(arrows).GetDisplayColorPrimvar().Get()[0]
+        for linear, shown in zip(color, (0.8, 0.3, 0.1)):
+            self.assertAlmostEqual(linear, ((shown + 0.055) / 1.055) ** 2.4, places=6)
+
+    def test_drawing_after_a_model_that_cannot_be_meshed(self) -> None:
+        """A drawing keeps its own values, not those of the model that is left out."""
+        import numpy as np
+        from pxr import Usd, UsdGeom
+
+        quad = snapshot_module.capture_model(self.model, self.path / "quad")
+        drawing = snapshot_module.capture_model(self.model, self.path / "drawing")
+        reader = vtk.vtkXMLPolyDataReader()
+        reader.SetFileName(str(drawing.parent / "model.vtp"))
+        reader.Update()
+        count = reader.GetOutput().GetNumberOfPoints()
+        speed = vtk.vtkFloatArray()
+        speed.SetName("speed_m_s")
+        for index in range(count):
+            speed.InsertNextValue(0.1 * index)
+        reader.GetOutput().GetPointData().AddArray(speed)
+        writer = vtk.vtkXMLPolyDataWriter()
+        writer.SetFileName(str(drawing.parent / "model.vtp"))
+        writer.SetInputData(reader.GetOutput())
+        writer.Write()
+        drawing.write_text(json.dumps({
+            **json.loads(drawing.read_text()), "drawing": True, "name": "Arrows",
+            "rgba": [[1.0, 0.0, 0.0, 1.0]] * count, "color_interpolation": "vertex",
+            "color_by": "speed_m_s", "color_range": [0.0, 1.0],
+        }))
+        with redirect_stdout(io.StringIO()):
+            output = worker.export_snapshots(
+                [quad, drawing], self.path / "one.usdc",
+                mesh_type="hexahedra", resolution=2.0,
+            )
+        stage = Usd.Stage.Open(str(output))
+        (arrows,) = stage.GetPrimAtPath("/World/SlicerModel").GetChildren()
+        self.assertEqual(arrows.GetName(), "Arrows")
+        values = UsdGeom.PrimvarsAPI(arrows).GetPrimvar("physio:speed_m_s")
+        self.assertTrue(values)
+        np.testing.assert_allclose(
+            np.asarray(values.Get()), 0.1 * np.arange(count), rtol=1e-6
+        )
 
     def capture_cube(self) -> None:
         """Capture a closed 10 mm cube in place of the open fixture quad."""
@@ -765,6 +1061,35 @@ class UsdRoundTripTests(unittest.TestCase):
         self.assertEqual(
             meshes[0].GetCustomDataByKey("monai_physio:element_size_mm"), 2.0
         )
+
+    def test_volume_mesh_of_a_model_colored_by_a_value(self) -> None:
+        """Its cells have one color: those of the surface do not map onto them."""
+        from pxr import Usd, UsdGeom
+
+        self.capture_cube()
+        path = self.path / "snapshot.json"
+        metadata = json.loads(path.read_text())
+        reader = vtk.vtkXMLPolyDataReader()
+        reader.SetFileName(str(self.path / "model.vtp"))
+        reader.Update()
+        count = reader.GetOutput().GetNumberOfPoints()
+        path.write_text(json.dumps({
+            **metadata, "rgba": [[1.0, 0.0, 0.0, 1.0]] * count,
+            "color_interpolation": "vertex",
+        }))
+        for mesh_type, schema in (
+            ("tetrahedra", UsdGeom.TetMesh), ("hexahedra", UsdGeom.Mesh)
+        ):
+            with self.subTest(mesh_type), redirect_stdout(io.StringIO()):
+                output = worker.export_snapshots(
+                    [path], self.path / f"{mesh_type}.usdc",
+                    mesh_type=mesh_type, resolution=2.0,
+                )
+                stage = Usd.Stage.Open(str(output))
+                (prim,) = stage.GetPrimAtPath("/World/SlicerModel").GetChildren()
+                color = schema(prim).GetDisplayColorPrimvar()
+                self.assertEqual(color.GetInterpolation(), UsdGeom.Tokens.constant)
+                self.assertEqual(len(color.Get()), 1)
 
     def test_tetrahedra_anatomy_materials(self) -> None:
         from pxr import Usd, UsdGeom, UsdShade

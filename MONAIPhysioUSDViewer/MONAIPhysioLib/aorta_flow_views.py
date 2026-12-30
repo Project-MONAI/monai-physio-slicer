@@ -6,9 +6,10 @@ workflows (AortaWorkflowSimulateFlow1DNS, 3DNS and FSINS), for the last
 simulated beat, one file of each kind per frame:
 
 - 3D and FSI: ``lumen_fNNN.vtu``, the lumen tetrahedra with point data
-  ``velocity_m_s``, ``speed_m_s`` and ``pressure_mmhg`` (for FSI the points
-  are moved by the wall displacement); ``streamlines_fNNN.vtp``, the
-  instantaneous streamlines of that frame's velocity, seeded on the root inlet.
+  ``velocity_m_s``, ``speed_m_s`` and ``pressure_mmhg`` (for FSI also
+  ``displacement_m``, by which the points have moved with the wall);
+  ``streamlines_fNNN.vtp``, the instantaneous streamlines of that frame's
+  velocity, seeded on the root inlet.
 - 1D: ``centerline_fNNN.vtp``, a tube of the lumen's equivalent radius along
   the centerline with the section-mean ``velocity_m_s`` and ``pressure_mmhg``.
 - All: the root inlet's center, outward normal and equivalent radius
@@ -188,6 +189,8 @@ def write_views_3d(
         lumen.point_data["pressure_mmhg"] = (
             np.asarray(frames["pressure_pa"][index]) / MMHG_PA
         )
+        if displacement is not None:
+            lumen.point_data["displacement_m"] = np.asarray(displacement[index])
         lumen.set_active_scalars("speed_m_s")
         path = output_dir / frame_name("lumen", index, ".vtu")
         lumen.save(str(path))

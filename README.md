@@ -149,7 +149,8 @@ To view the scene:
    - with **Include the volumes shown in the slice views**, those volumes, of
      the views in the current layout or whose slice is shown in 3D, and volumes
      shown by volume rendering. All voxels are written, and the viewer
-     shows slices of them, starting with the coronal slice of the first volume.
+     shows slices of them, starting with the coronal slice of the first volume;
+   - flow and motion fields, as **Flow and motion** says (below).
 
    With **Include all frames of sequences**, whatever a sequence browser changes,
    or moves with a transform, is written for every item, at the browser's
@@ -158,7 +159,7 @@ To view the scene:
    visibility that change over time are written, but MONAI-Physio's viewer does not
    play these changes.
 
-   What cannot be converted (lines, textures, color volumes, a nonlinear
+   What cannot be converted (points, textures, color volumes, a nonlinear
    transform on a volume, a volume that moves or changes its size from frame to
    frame, an object that several sequence browsers change, a segment that some
    frames lack, a clipped segmentation, ...) is skipped with a log message.
@@ -193,6 +194,8 @@ samples:
 /World
   /SlicerModel/<name>         one Mesh (or TetMesh) per model or segment
   /Images/<volume name>       one image per volume, with MONAI-Physio's schema
+  /Fields/<name>              one velocity or displacement field per transform or
+                              tetrahedral model, with MONAI-Physio's schema
   /Looks/<material>           SlicerMaterial, or one OmniSurface_<anatomy>
   /Camera, /DistantLight
 ```
@@ -200,12 +203,43 @@ samples:
 **AutoRun** works like Slicer's CLI modules (e.g. Model Maker): while the
 AutoRun button is down, the file is re-written after a short pause. Its menu
 selects the triggers: **AutoRun on changed parameter** (scene choice, colors,
-mesh type, resolution, output file), **AutoRun on modified input** (a model,
-segmentation or volume, its display settings, its transform, the set of them,
+mesh type, resolution, flow and motion, output file), **AutoRun on modified input**
+(a model, segmentation, volume or transform, its display settings, its transform, the
+set of them,
 or the volumes shown change), and **AutoRun cancels running
 process** (otherwise a change during an export queues one more run). While a
 sequence plays, AutoRun waits until it stops. This
 writes a file; it is not Live Sync into a running Omniverse app.
+
+**Flow and motion** chooses how velocity and displacement fields are written. Slicer
+holds them as nonlinear transforms, such as the **Aorta velocity** of an aortic flow,
+the **Lung motion** of a simulation or the result of a deformable registration, and as
+vectors at the points of tetrahedral models, such as the **Aorta lumen**:
+
+- **As fields (drawn by the viewer)** (default) writes the vectors, at the points where
+  they are stored. The viewer draws arrows, streamlines or, for a velocity, particles
+  from them, and you change these there. Other USD applications show nothing of a field.
+  - Every nonlinear transform is written, shown or not. A hidden one is hidden in the
+    viewer at first.
+  - A visible tetrahedral model is written as its surface and as a field, if it has an
+    array whose name starts with `velocity` or `displacement` and ends in its unit, such as
+    `velocity_m_s` or `displacement_mm`. Its pressure (`pressure_pa` or `pressure_mmhg`) is
+    written too and can color a cross-section in the viewer.
+  - The arrows, contours and streamlines that Slicer shows are left out, and so is
+    **Aorta velocity** while **Aorta lumen**, from which it was sampled, is shown and
+    can be written as a field.
+  - The transform must be a displacement grid or a B-spline, or the inverse of one, with
+    only linear transforms above it. Convert another one, such as a thin-plate spline, to
+    a grid transform with the **Transforms** module first. A B-spline and an inverse are
+    sampled on a grid.
+  - Where the vector is zero, a point counts as outside the field, and nothing is drawn.
+- **As surfaces (arrows, contours and streamlines, as Slicer shows them)** writes what
+  the 3D views show of the transforms, with its size, spacing and colors: arrows, contours
+  and the warped grid, each as a mesh, and models such as streamlines. Every USD
+  application shows them, but the viewer cannot change them. A transform is drawn
+  only if its display is visible in 3D and has a region.
+
+**Single model** writes the field of that model, but no transforms.
 
 **Colors and materials** chooses how exported objects look:
 
@@ -230,7 +264,8 @@ writes a file; it is not Live Sync into a running Omniverse app.
   primvar.
 
 **Mesh** chooses the geometry written for each model. With tetrahedra or
-hexahedra, only the shown frame of the scene is converted, also of its volumes:
+hexahedra, only the shown frame of the scene is converted, also of its volumes and
+fields, and arrows, contours and streamlines stay surfaces:
 
 - **Surface** (default) writes the model's own polygons.
 - **Tetrahedra** fills each model with voxel elements of the **Sampling
@@ -308,6 +343,7 @@ copy from an earlier release is otherwise kept.
     VTP/   ten predicted lung surfaces, plus the segmented and fitted surfaces,
            the shape-model parameters and the lung mask
     CT/    the CT warped to each stage (<name>_s000_ct.mha ... _s090_ct.mha)
+    Motion/   the displacement to each stage (<name>_s000_motion.mha ...)
     <name>_respiration.usd   the animated USD
   ```
   The surfaces are always written (to the **VTK surface subfolder name**
@@ -317,6 +353,21 @@ copy from an earlier release is otherwise kept.
   **MONAI-Physio anatomy materials** (the lung OmniSurface material). **Write
   the 4D-CT** adds `CT/`, loaded as the **Lung 4D-CT** sequence; leaving it off
   skips the warping, the slowest and most memory-hungry part.
+
+  **Compute motion fields** (off by default) adds `Motion/`: how far each point of the
+  CT has moved at each stage, in millimeters on a 5 mm grid. The fields load as the
+  **Lung motion** sequence of transforms, hidden at first. Show one as arrows, a grid or
+  contours in the **Display** section of the **Transforms** module, or put a node of the
+  CT's anatomy, such as a segmentation, under it to move it with the breath. The
+  animated USD holds the same fields; choose the motion in its viewer to draw them.
+  They are the forward counterparts of the fields that warp the 4D-CT. A Gaussian filter
+  (sigma 10 mm; 15 mm for the breath in the combined simulation) spreads the motion of
+  the surfaces into the volume, and outside the organ only the motion along its surface
+  normal is kept. The fields therefore show about a quarter less motion than the
+  surfaces, which follow the network's exact values. In one chest CT the lung surfaces
+  moved 1 to 2 mm on average at most stages, and the fields differed from that by 0.3 to
+  0.7 mm on average and by up to 4 mm. The heart surfaces moved 3 to 6 mm at most stages,
+  and the fields differed by 1 to 1.7 mm on average and by up to 11 mm.
 
 **Frames per breath** (2-50, default 10) sets how many stages are simulated, and
 **Respirations per minute** (default 12) the breathing rate: the USD and the sequence
@@ -379,7 +430,8 @@ from, which only approximates them, and runs on a CUDA GPU:
 TotalSegmentator also runs its `lung_vessels` and `body` tasks, which these
 simulations do not use, so it takes longer than its heart labels alone would.
 
-Results load as the **Heart surfaces** and **Heart 4D-CT** sequences under the
+Results load as the **Heart surfaces**, **Heart 4D-CT** and **Heart motion** sequences
+(the last two if they were computed) under the
 **Cardiac motion** browser, and the USD is `<name>_heartbeat.usd` (**MONAI-Physio
 anatomy materials** use the heart OmniSurface material). **Frames per
 heartbeat** (2-50, default 10) sets the stages simulated and **Beats per minute**
@@ -419,7 +471,9 @@ them. The heart beats independently of the breath.
   (`<name>_lung_f000.vtp`, `<name>_heart_f000.vtp`, ...) and loads as the
   **Lung surfaces** and **Heart surfaces** sequences; `CT/` holds the CT warped
   by the combined motion at each frame (`<name>_f000_ct.mha`, ...) and loads as
-  the **Lung and heart 4D-CT** sequence, all under the **Respiratory and cardiac
+  the **Lung and heart 4D-CT** sequence; `Motion/` holds the combined displacement at
+  each frame (`<name>_f000_motion.mha`, ...) and loads as the **Lung and heart motion**
+  sequence; all are under the **Respiratory and cardiac
   motion** browser; the USD is `<name>_simulation.usd` and holds both organs as
   `lung` and `heart` prims, each in its Slicer color or its MONAI-Physio
   anatomy material. Writing the 4D-CT is the slowest part and needs disk space
@@ -585,6 +639,11 @@ is too small for the geometry to open. When time steps of the simulation did
 not converge (for FSI, the fluid-wall coupling), the log says so when the
 results load.
 
+**MONAI-Physio USD Viewer** can also convert the loaded results with the rest of the
+scene. The fields are then those of `aorta_flow.usd`, from the lumen mesh for 3D and FSI;
+for 1D the velocity is on the grid of **Aorta velocity** instead of the centerline. That
+file does not hold the conditions and settings of the run, as `aorta_flow.usd` does.
+
 These are the tutorials' educational models: rigid or simple elastic walls,
 Newtonian blood, outlet resistances and compliances assumed and calibrated to
 the input pressures, and no convergence study of the 3D meshes or time steps.
@@ -597,11 +656,13 @@ clinical use.
 | Slicer property | USD result |
 | --- | --- |
 | Surface geometry | Triangulated mesh |
+| Lines | Mesh of tubes with a radius of 0.3 mm |
 | Linear/nonlinear parent transforms | Baked into a copy; original model unchanged |
 | Solid RGB and opacity | Display primvars and bound USD Preview Surface |
 | Point/cell scalar colors | Baked lookup-table colors and alpha |
 | Segment surface, color and 3D opacity | As a model's |
 | Scalar volume and label map | MONAI-Physio image: all voxels, grid, linear transform and window/level |
+| Velocity or displacement in a nonlinear transform or a tetrahedral model | MONAI-Physio field: the vectors in SI units, on their grid or tetrahedra; or the surfaces that Slicer draws |
 | Sequence items | Time samples at the browser's playback rate |
 | Visibility and backface culling | USD visibility and double-sided attributes |
 | Flat/smooth shading | Explicit point normals |
@@ -611,7 +672,7 @@ clinical use.
 
 Types of voxel that ITK's Python cannot read are stored as 16-bit whole numbers
 if they fit, else as 32-bit floating point.
-Textures, clipping, lines/points, wireframe display, frontface culling, multiple
+Textures, clipping, points, wireframe display, frontface culling, multiple
 display nodes and view-restricted display nodes are rejected with an explanation.
 Transform hierarchies and field-data arrays are not reconstructed as USD objects.
 Lighting coefficients, camera, exposure, selected-object highlights, folder

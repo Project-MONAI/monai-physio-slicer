@@ -79,6 +79,7 @@ class CombinedSimulationWorkerTests(unittest.TestCase):
                     "--slicer-heart-color", "0.4", "0.5", "0.6", "--frames", "30",
                     "--cycles-per-minute", "15", "--cardiac-cycles-per-minute", "75",
                     "--usd-name", "Both.usdc", "--segmenter", "nvsegment",
+                    "--motion-dir", "motion",
                 ])
             self.assertFalse((vtp / "result.json").exists())
             fit.assert_called_once()
@@ -86,7 +87,7 @@ class CombinedSimulationWorkerTests(unittest.TestCase):
             run.assert_called_once_with(
                 Path("ct.nrrd"), "Chest", Path(tmp), vtp, Path("ct"), Path("usd"),
                 "anatomy", (0.1, 0.2, 0.3), (0.4, 0.5, 0.6), 30, 15.0, 75.0,
-                "Both.usdc",
+                "Both.usdc", motion_dir=Path("motion"),
             )
 
     def test_unusable_rates_stop_before_the_slow_steps(self) -> None:
@@ -403,9 +404,49 @@ class CombinedSimulationRunTests(unittest.TestCase):
         np.testing.assert_allclose(first, original, atol=1.0)
         self.assertIsNone(result["usd"])
 
+    def test_motion_fields_compose_the_beat_and_the_breath(self) -> None:
+        import itk
+        import numpy as np
+        from pxr import Usd, UsdGeom
+
+        result = self.run_worker(
+            ct_dir=None, usd_dir=self.usd, motion_dir=Path(self.tmp.name) / "motion",
+            frames=20,
+        )
+        self.assertEqual(len(result["motion"]), 20)
+        breath, beat = self.RHYTHMS["respiratory"], self.RHYTHMS["cardiac"]
+
+        def moved(points, a, b):
+            return breath.restricted(beat.restricted(points, b), a)
+
+        # At 5 beats per breath over 20 frames, frame f sits on breath phase f / 2
+        # and heartbeat stage 5f / 2: odd frames blend the stages around them.
+        for frame, corners in (
+            (0, [(0.0, 0.0)]),
+            (6, [(0.3, 0.5)]),
+            (3, [(0.1, 0.7), (0.1, 0.8), (0.2, 0.7), (0.2, 0.8)]),
+        ):
+            field = itk.imread(result["motion"][frame])
+            stub.assert_same_grid(self, field, stub.ct_image())
+            points = stub.image_points(field)
+            expected = np.mean([moved(points, a, b) - points for a, b in corners], axis=0)
+            np.testing.assert_allclose(
+                itk.array_from_image(field), expected, atol=1e-3
+            )
+        # The other order moves points elsewhere, so the check tells them apart.
+        points = stub.image_points(stub.ct_image())
+        swapped = beat.restricted(breath.restricted(points, 0.3), 0.5)
+        self.assertGreater(np.abs(swapped - moved(points, 0.3, 0.5)).max(), 0.1)
+
+        stage = Usd.Stage.Open(result["usd"])
+        prim = stage.GetPrimAtPath(f"/World/Fields/{worker.MOTION_NAME}")
+        primvar = UsdGeom.PrimvarsAPI(prim).GetPrimvar("physio:displacement_m")
+        self.assertEqual(primvar.GetTimeSamples(), [float(i) for i in range(20)])
+
     def test_without_ct_no_volumes_are_written(self) -> None:
         result = self.run_worker(ct_dir=None, frames=10)
         self.assertEqual(result["images"], [])
+        self.assertEqual(result["motion"], [])
         self.assertFalse(self.ct.exists())
 
     def test_missing_fit_output_is_reported(self) -> None:

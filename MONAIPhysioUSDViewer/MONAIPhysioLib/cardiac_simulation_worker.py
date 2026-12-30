@@ -11,7 +11,7 @@ Writes ``result.json`` in the VTP folder listing the outputs, in the same form
 as the respiratory worker. Run with PythonSlicer::
 
     python cardiac_simulation_worker.py --image CT.nrrd --name NAME
-        --weights-dir DIR --vtp-dir DIR [--ct-dir DIR]
+        --weights-dir DIR --vtp-dir DIR [--ct-dir DIR] [--motion-dir DIR]
         [--segmenter totalsegmentator-academic|simpleware|nvsegment]
         [--simpleware-exe PATH]
         [--usd-dir DIR [--usd-colors slicer|anatomy] [--slicer-color R G B]]
@@ -45,12 +45,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from respiratory_simulation_worker import (  # noqa: E402
     MAX_FRAMES,
     PhaseProgress,
+    add_motion_to_usd,
     cycle_stages,
     exit_with_parent,
     fit_grid_image,
     fit_in_child_process,
     frames_per_second,
     gpu_status,
+    predict_motion_fields,
     predict_stages,
     progress,
     read_ct,
@@ -68,6 +70,9 @@ USD_COLORS = ("slicer", "anatomy")
 # Slicer's GenericAnatomyColors heart color, used when none is given.
 SLICER_HEART_COLOR = (206 / 255, 110 / 255, 84 / 255)
 WEIGHTS_SUBFOLDER = "physicsnemo_mgn_duke_heart_motion"
+
+# Name of the motion field in the USD.
+MOTION_NAME = "Heart_motion"
 
 # Values from tutorials/parameters_duke_heart_4d_labelmaps.py.
 ICP_TRANSFORM_TYPE = "Similarity"
@@ -232,6 +237,7 @@ def run(
     segmenter_name: str = DEFAULT_SEGMENTER,
     simpleware_exe: Optional[str] = None,
     phase: str = "all",
+    motion_dir: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Run the simulation and return the result listing written to result.json.
 
@@ -260,7 +266,7 @@ def run(
     fps = frames_per_second(frames, cycles_per_minute)
     log_level = logging.INFO
     logging.basicConfig(level=log_level, stream=sys.stdout)
-    for directory in (vtp_dir, ct_dir, usd_dir):
+    for directory in (vtp_dir, ct_dir, usd_dir, motion_dir):
         if directory is not None:
             directory.mkdir(parents=True, exist_ok=True)
     model_dir = weights_dir / WEIGHTS_SUBFOLDER
@@ -388,11 +394,13 @@ def run(
         for required in (pca_coefficients_file, fitted_reference_mesh_file, mask_file):
             if not required.exists():
                 raise FileNotFoundError(f"Missing shape-model fit output: {required}")
-        # Only the CT warp needs the CT and the organ mask.
-        patient_image = read_ct(image_file, quiet=True) if ct_dir else None
-        heart_mask = itk.imread(str(mask_file)) if ct_dir else None
+        # Only the CT warp and the motion fields need the CT and the organ mask.
+        needed = ct_dir is not None or motion_dir is not None
+        patient_image = read_ct(image_file, quiet=True) if needed else None
+        heart_mask = itk.imread(str(mask_file)) if needed else None
 
-    predict_end = 92 if usd_dir is not None else 98
+    motion_end = 92 if usd_dir is not None else 98
+    predict_end = motion_end - 10 if motion_dir is not None else motion_end
     progress(
         60, f"Predicting {frames} cardiac stages"
         + (" and warping the CT" if ct_dir else "")
@@ -423,10 +431,18 @@ def run(
             Path(warped_file).replace(moved)
             images.append(str(moved))
 
+    motion_files: list[str] = []
+    if motion_dir is not None:
+        motion_files = predict_motion_fields(
+            movement, phases, predict_end, motion_end, patient_image, heart_mask,
+            motion_dir, name, shape_parameters=pca_coefficients_file, stages=stages,
+            fitted_reference_mesh=fitted_reference_mesh_file,
+        )
+
     usd_file = None
     if usd_dir is not None:
-        progress(predict_end, f"Writing the USD with {usd_colors} colors")
-        phases.phase(predict_end, 99)
+        progress(motion_end, f"Writing the USD with {usd_colors} colors")
+        phases.phase(motion_end, 99)
         usd_workflow = WorkflowConvertVTKToUSD(log_level=log_level)
         usd_workflow.set_appearance("anatomy" if usd_colors == "anatomy" else "solid")
         usd_workflow.set_anatomy_type("heart" if usd_colors == "anatomy" else None)
@@ -441,6 +457,8 @@ def run(
                 output_directory=usd_dir,
             )["usd_file"]
         )
+        if motion_files:
+            add_motion_to_usd(usd_file, MOTION_NAME, motion_files, fps)
 
     MONAIPhysioBase.set_progress_callback(None)
     result = {
@@ -448,6 +466,7 @@ def run(
         "frames_per_second": fps,
         "surfaces": [str(p) for p in infer_result["predicted_surfaces"]],
         "images": images,
+        "motion": motion_files,
         "usd": usd_file,
     }
     (vtp_dir / "result.json").write_text(json.dumps(result), encoding="utf-8")
@@ -462,6 +481,8 @@ def main(argv: Optional[list[str]] = None) -> None:
     parser.add_argument("--weights-dir", type=Path, required=True)
     parser.add_argument("--vtp-dir", type=Path, required=True)
     parser.add_argument("--ct-dir", type=Path)
+    parser.add_argument("--motion-dir", type=Path,
+                        help="write the displacement field of each stage here")
     parser.add_argument("--usd-dir", type=Path)
     parser.add_argument("--usd-colors", choices=USD_COLORS, default="slicer")
     parser.add_argument("--usd-name",
@@ -514,7 +535,7 @@ def main(argv: Optional[list[str]] = None) -> None:
         args.image, args.name, args.weights_dir, args.vtp_dir, args.ct_dir,
         args.usd_dir, args.usd_colors, tuple(args.slicer_color),
         args.frames, args.cycles_per_minute, args.usd_name,
-        args.segmenter, args.simpleware_exe, phase=phase,
+        args.segmenter, args.simpleware_exe, phase=phase, motion_dir=args.motion_dir,
     )
 
 
